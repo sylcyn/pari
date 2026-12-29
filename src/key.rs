@@ -9,7 +9,6 @@ use zeroize::Zeroizing;
 use crate::error::Error;
 use crate::store::RowId;
 
-const FORMAT: u8 = 1;
 const NONCE_LEN: usize = 24;
 /// Records are padded to a multiple of this, so storage sees only a rough size.
 const BUCKET: usize = 256;
@@ -59,6 +58,7 @@ pub struct Secrets {
 
 impl Secrets {
     pub fn new(key: &Key) -> Self {
+        // Another way of sealing needs other names here, so that no version misreads another's data.
         let derive = |purpose| Zeroizing::new(blake3::derive_key(purpose, key.as_bytes()));
         Self {
             seal: derive("syncato.v1.seal"),
@@ -88,19 +88,11 @@ impl Secrets {
             .cipher()
             .encrypt(&XNonce::from(nonce), place(row, &padded))
             .map_err(|_| Error::TooLarge)?;
-        let mut out = Vec::with_capacity(1 + NONCE_LEN + sealed.len());
-        out.push(FORMAT);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
-        Ok(out)
+        Ok([&nonce[..], &sealed].concat())
     }
 
     pub fn open(&self, row: &RowId, sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        let (format, rest) = sealed.split_first().ok_or(Error::Damaged)?;
-        if *format != FORMAT {
-            return Err(Error::UnknownFormat);
-        }
-        let (nonce, body) = rest
+        let (nonce, body) = sealed
             .split_first_chunk::<NONCE_LEN>()
             .ok_or(Error::Damaged)?;
         let mut plain = self
@@ -138,7 +130,7 @@ mod tests {
         for len in [0, 1, 251, 252, 253, 5000] {
             let plain = vec![7u8; len];
             let sealed = secrets.seal(&[1; 16], &plain)?;
-            assert_eq!((sealed.len() - 1 - NONCE_LEN - 16) % BUCKET, 0);
+            assert_eq!((sealed.len() - NONCE_LEN - 16) % BUCKET, 0);
             assert_eq!(secrets.open(&[1; 16], &sealed)?, plain);
             assert!(secrets.open(&[2; 16], &sealed).is_err());
             assert!(other.open(&[1; 16], &sealed).is_err());

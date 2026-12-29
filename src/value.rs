@@ -1,3 +1,5 @@
+use core::cmp::Ordering;
+
 use crate::error::Error;
 use crate::id::Id;
 
@@ -168,11 +170,28 @@ impl Value {
         })
     }
 
-    /// Unlike `==`, a NaN is the same as itself.
-    pub(crate) fn same(&self, other: &Self) -> bool {
+    /// A fixed order for all values. Unlike with `==`, a NaN equals itself.
+    pub(crate) fn order(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-            _ => self == other,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => a.to_bits().cmp(&b.to_bits()),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
+            (Self::List(a), Self::List(b)) => a.cmp(b),
+            _ => self.kind().cmp(&other.kind()),
+        }
+    }
+
+    const fn kind(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int(_) => 2,
+            Self::Float(_) => 3,
+            Self::Text(_) => 4,
+            Self::Bytes(_) => 5,
+            Self::List(_) => 6,
         }
     }
 }

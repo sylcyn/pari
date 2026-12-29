@@ -13,6 +13,12 @@ pub struct Id([u8; 16]);
 
 static LAST: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Replaces the clock on this thread.
+    pub static TEST_CLOCK: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+}
+
 impl Id {
     /// Six bytes of time, then ten random ones.
     pub(crate) fn new() -> Result<Self, Error> {
@@ -41,6 +47,10 @@ impl Id {
 }
 
 pub fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_CLOCK.get() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

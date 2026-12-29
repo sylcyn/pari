@@ -1,21 +1,24 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Params, TransactionBehavior, params,
+};
 
 use crate::error::Error;
-use crate::store::{Each, Edit, RowId, Store};
+use crate::store::{Each, Row, RowId, Rows, Store, Work};
 
 /// Marks the file as ours: "Sync" in ASCII.
 const APPLICATION_ID: i32 = 0x5379_6e63;
-const FORMAT: i32 = 1;
+const FORMAT: i32 = 2;
 const SCHEMA: &str = "
 CREATE TABLE syncato_rows (
     id BLOB NOT NULL PRIMARY KEY,
     in_group BLOB NOT NULL,
+    mark BLOB NOT NULL,
     data BLOB NOT NULL
 ) WITHOUT ROWID;
-CREATE INDEX syncato_groups ON syncato_rows (in_group);";
+CREATE INDEX syncato_groups ON syncato_rows (in_group, mark);";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Keeps rows in an SQLite file. [`Syncato::open`](crate::Syncato::open) uses it.
@@ -117,46 +120,72 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const READ: &str = "SELECT data FROM syncato_rows WHERE id = ?1";
-
 impl Store for SqliteStore {
+    fn read(&mut self, work: Work<'_>) -> Result<(), Error> {
+        let tx = self.0.transaction()?;
+        work(&mut SqliteRows(&tx))
+    }
+
+    fn write(&mut self, work: Work<'_>) -> Result<(), Error> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        work(&mut SqliteRows(&tx))?;
+        Ok(tx.commit()?)
+    }
+}
+
+/// The rows inside a transaction, which is undone unless it is committed.
+struct SqliteRows<'a>(&'a Connection);
+
+impl SqliteRows<'_> {
+    fn each(&self, sql: &str, of: impl Params, each: Each<'_>) -> Result<(), Error> {
+        let mut query = self.0.prepare(sql)?;
+        let mut rows = query.query(of)?;
+        while let Some(row) = rows.next()? {
+            // Something other than bytes is damage, and as good as nothing.
+            let bytes = row.get_ref(1)?.as_blob().unwrap_or_default();
+            each(row.get(0).map_err(|_| Error::Damaged)?, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Rows for SqliteRows<'_> {
     fn is_empty(&mut self) -> Result<bool, Error> {
         let sql = "SELECT NOT EXISTS (SELECT 1 FROM syncato_rows)";
         Ok(self.0.query_row(sql, [], |row| row.get(0))?)
     }
 
-    fn read(&mut self, row: &RowId) -> Result<Option<Vec<u8>>, Error> {
-        let mut read = self.0.prepare(READ)?;
-        Ok(read.query_row([row], |row| row.get(0)).optional()?)
+    fn get(&mut self, id: &RowId) -> Result<Option<Row>, Error> {
+        let sql = "SELECT data, mark FROM syncato_rows WHERE id = ?1";
+        let row = self.0.query_row(sql, [id], |row| {
+            let bytes = |at| -> rusqlite::Result<_> {
+                Ok(row.get_ref(at)?.as_blob().unwrap_or_default().to_vec())
+            };
+            Ok(Row {
+                data: bytes(0)?,
+                mark: bytes(1)?,
+            })
+        });
+        Ok(row.optional()?)
     }
 
-    fn scan(&mut self, group: &RowId, each: Each<'_>) -> Result<(), Error> {
-        let mut scan = self
-            .0
-            .prepare("SELECT id, data FROM syncato_rows WHERE in_group = ?1")?;
-        let mut rows = scan.query([group])?;
-        while let Some(row) = rows.next()? {
-            let data = row.get_ref(1)?.as_blob().map_err(|_| Error::Damaged)?;
-            each(row.get(0)?, data)?;
-        }
+    fn put(&mut self, id: &RowId, group: &RowId, row: Row) -> Result<(), Error> {
+        self.0.execute(
+            "INSERT INTO syncato_rows (id, in_group, mark, data) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET mark = excluded.mark, data = excluded.data",
+            params![id, group, row.mark, row.data],
+        )?;
         Ok(())
     }
 
-    fn edit(&mut self, row: &RowId, group: &RowId, edit: Edit<'_>) -> Result<(), Error> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old: Option<Vec<u8>> = tx
-            .prepare(READ)?
-            .query_row([row], |row| row.get(0))
-            .optional()?;
-        if let Some(data) = edit(old.as_deref())? {
-            tx.prepare(
-                "INSERT INTO syncato_rows (id, in_group, data) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (id) DO UPDATE SET data = excluded.data",
-            )?
-            .execute(params![row, group, data])?;
-        }
-        Ok(tx.commit()?)
+    fn data(&mut self, group: &RowId, each: Each<'_>) -> Result<(), Error> {
+        let sql = "SELECT id, data FROM syncato_rows WHERE in_group = ?1";
+        self.each(sql, [group], each)
+    }
+
+    fn marks(&mut self, each: Each<'_>) -> Result<(), Error> {
+        self.each("SELECT id, mark FROM syncato_rows", [], each)
     }
 }

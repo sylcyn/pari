@@ -30,11 +30,16 @@ mod db;
 mod error;
 mod id;
 mod key;
+#[cfg(kani)]
+mod proofs;
 mod query;
 mod record;
+#[cfg(test)]
+mod simulation;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 mod store;
+mod sync;
 mod value;
 
 pub use db::{Change, ChangeKind, Collection, Item, Syncato};
@@ -45,5 +50,6 @@ pub use query::Query;
 pub use record::{MAX_RECORD_BYTES, Record, Stored};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
-pub use store::{Each, Edit, MemoryStore, RowId, Store};
+pub use store::{Each, MemoryStore, Row, RowId, Rows, Store, Work};
+pub use sync::{Answer, Download, MemoryRelay, Page, RelayId, SyncReport, Transport, Upload};
 pub use value::{Field, Value};

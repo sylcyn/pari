@@ -39,12 +39,19 @@ pub enum Error {
     InvalidId,
     /// Reading or writing the store failed.
     Store(Box<dyn std::error::Error + Send + Sync>),
+    /// The relay could not be reached or did not do its part.
+    Relay(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl Error {
     /// For a [`Store`](crate::Store) of your own.
     pub fn store(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Store(cause.into())
+    }
+
+    /// For a [`Transport`](crate::Transport) of your own.
+    pub fn relay(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Relay(cause.into())
     }
 }
 
@@ -68,6 +75,7 @@ impl fmt::Display for Error {
             Self::NoRandomNumbers => f.write_str("the system has no secure random numbers"),
             Self::InvalidId => f.write_str("not a record ID"),
             Self::Store(cause) => write!(f, "storage failed: {cause}"),
+            Self::Relay(cause) => write!(f, "syncing failed: {cause}"),
         }
     }
 }
@@ -75,7 +83,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(cause) => Some(&**cause),
+            Self::Store(cause) | Self::Relay(cause) => Some(&**cause),
             _ => None,
         }
     }

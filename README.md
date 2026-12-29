@@ -1,10 +1,10 @@
 # Syncato
 
-Syncato keeps an application's records in an encrypted file that works offline. It is built to sync
-them between one person's devices, without accounts.
+Syncato keeps an application's records in an encrypted file that works offline, and merges the changes
+that one person makes on several devices. It needs no accounts.
 
-> **Status:** storage, queries and change hooks work today. Syncing between devices is not built yet,
-> and the file format can still change.
+> **Status:** storage, queries, change hooks and merging work today. The server that devices sync
+> through is not built yet, so for now you bring your own connection. The file format can still change.
 
 ## Install
 
@@ -88,8 +88,9 @@ db.on_change(|db, change| {
 });
 ```
 
-A hook runs after the change is saved, on the thread that made it. It does not hear about changes made
-by another program. Use the `db` it is given: a hook that owns one keeps the file open forever.
+A hook runs after the change is saved, on the thread that made it. `change.from_sync` tells whether it
+came from another device. A hook does not hear about changes made by another program. Use the `db` it is
+given: a hook that owns one keeps the file open forever.
 
 ### Use the trash
 
@@ -99,6 +100,32 @@ let trash = tasks.query().in_trash().to_vec()?;
 tasks.restore(id)?;
 tasks.delete_forever(id)?; // Cannot be undone.
 ```
+
+### Sync devices
+
+Devices that use the same key can sync through a relay, which keeps the newest encrypted copy of each
+record and can read none of them. `MemoryRelay` is one inside your program, for trying it out and for
+tests:
+
+```rust
+let relay = MemoryRelay::new()?;
+let phone = Syncato::in_memory(Key::from_bytes(key)?)?;
+let laptop = Syncato::in_memory(Key::from_bytes(key)?)?;
+
+phone.collection::<Task>().add(&task)?;
+phone.sync_with(&mut relay.clone())?;
+laptop.sync_with(&mut relay.clone())?; // Now the laptop has it too.
+```
+
+To sync over a network, implement `Transport` for your connection. Its documentation lists what the
+relay behind it has to do.
+
+- When `sync_with` returns without an error, the relay has every change made before the call. The
+  exceptions are records that its report counts as `damaged` or `refused`. After an error nothing is
+  lost, so call it again later.
+- Edits to different fields of a record are both kept. If two devices edit the same field, the later
+  edit wins by their clocks, so a device whose clock is wrong can win or lose unfairly.
+- Moving a record to the trash does not undo edits to it. Deleting one forever does, on every device.
 
 ### Change a struct later
 
@@ -113,7 +140,11 @@ but not the key cannot read a record, and an altered one is an error. They can s
 are, roughly how large each is and which share a collection. Deleting a record forever leaves a small
 marker behind. Two files with the same key can be recognised as such.
 
-Someone who can change the file can remove a record or put back an old copy of one without being noticed.
+They can also see which records are waiting to sync. A relay sees how large each record is and when it
+changes, but not its collection.
+
+Someone who can change the file can remove a record or put back an old copy of one without being
+noticed. So can a relay, but it cannot make a device forget an edit that the device already has.
 
 ### Back up the file
 
@@ -129,6 +160,21 @@ changes, so open and close the database before you copy.
 ## Your own storage
 
 `Syncato::in_memory` keeps nothing, which suits tests. To keep records somewhere else, implement `Store`
-and pass it to `Syncato::with_store`. A store only receives encrypted data.
+and pass it to `Syncato::with_store`. A store only receives encrypted
+records and how far each one has synced.
 
 Set `default-features = false` to build without SQLite and C code. This leaves out `Syncato::open`.
+
+## Checks
+
+`cargo test` includes a simulation of three devices with wrong clocks, lost connections, failing disks
+and a relay restored from an old backup. After every run all devices must have the same records, with no
+edit lost.
+
+[Kani](https://github.com/model-checking/kani) proves that two edits of a field always have one winner,
+whatever order they arrive in. The proofs are in [`src/proofs.rs`](src/proofs.rs), which names what they
+cover:
+
+```sh
+cargo kani --no-default-features
+```

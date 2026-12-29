@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use syncato::{Error, Id, Key, Syncato, record};
+use syncato::{Error, Id, Key, MemoryRelay, Syncato, record};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
 
@@ -110,7 +110,7 @@ fn a_wrong_key_and_the_files_of_others_are_refused_and_left_alone() -> Result {
         assert_eq!(std::fs::read(&path)?, before, "{path:?}");
     }
 
-    rusqlite::Connection::open(folder.file())?.execute_batch("PRAGMA user_version = 2;")?;
+    rusqlite::Connection::open(folder.file())?.execute_batch("PRAGMA user_version = 1;")?;
     assert!(matches!(
         Syncato::open(folder.file(), key()?),
         Err(Error::UnknownFormat)
@@ -350,6 +350,82 @@ fn one_damaged_record_does_not_hide_the_rest() -> Result {
     assert!(tasks.query().count().is_err() && tasks.query().first().is_err());
     let (found, errors) = tasks.query().to_vec_partial()?;
     assert_eq!((found.len(), errors.len()), (2, 1));
+    Ok(())
+}
+
+#[test]
+fn files_sync_and_carry_on_where_they_were_and_a_damaged_row_is_repaired() -> Result {
+    let relay = &mut MemoryRelay::new()?;
+    let (folder, other) = (Folder::new()?, Folder::new()?);
+    let id = {
+        let db = Syncato::open(folder.file(), key()?)?;
+        let id = db.collection().add(&task("one"))?;
+        assert_eq!(db.sync_with(relay)?.sent, 1);
+        id
+    };
+    let db = Syncato::open(folder.file(), key()?)?;
+    let report = db.sync_with(relay)?;
+    assert_eq!((report.received, report.sent), (0, 0));
+
+    let there = Syncato::open(other.file(), key()?)?;
+    there.sync_with(relay)?;
+    there
+        .collection::<Task>()
+        .update(id, |t| t.secret_field = "two".into())?;
+    there.sync_with(relay)?;
+    rusqlite::Connection::open(folder.file())?
+        .execute_batch("UPDATE syncato_rows SET data = x'01' WHERE in_group <> zeroblob(16)")?;
+    let report = db.sync_with(relay)?;
+    assert_eq!((report.received, report.damaged), (1, 0));
+    let item = db
+        .collection::<Task>()
+        .get(id)?
+        .ok_or(Error::NotFound(id))?;
+    assert_eq!(item.secret_field, "two");
+
+    // Nor can a damaged mark hold up an edit, even if it is not made of bytes.
+    for (at, mark) in [(1, "x'01'"), (2, "x''"), (3, "7"), (4, "'text'")] {
+        db.collection::<Task>().update(id, |t| t.count = at)?;
+        there
+            .collection::<Task>()
+            .update(id, |t| t.secret_field = mark.into())?;
+        there.sync_with(relay)?;
+        rusqlite::Connection::open(folder.file())?.execute_batch(&format!(
+            "UPDATE syncato_rows SET mark = {mark} WHERE in_group <> zeroblob(16)"
+        ))?;
+        assert_eq!(db.sync_with(relay)?.damaged, 0);
+        there.sync_with(relay)?;
+        for db in [&db, &there] {
+            let item = db
+                .collection::<Task>()
+                .get(id)?
+                .ok_or(Error::NotFound(id))?;
+            assert_eq!((&*item.secret_field, item.count), (mark, at));
+        }
+    }
+
+    // Not even if the relay has nothing new that would repair it.
+    db.sync_with(relay)?;
+    db.collection::<Task>().update(id, |t| t.count = 9)?;
+    rusqlite::Connection::open(folder.file())?
+        .execute_batch("UPDATE syncato_rows SET mark = x'' WHERE in_group <> zeroblob(16)")?;
+    db.sync_with(relay)?;
+    there.sync_with(relay)?;
+    let item = there
+        .collection::<Task>()
+        .get(id)?
+        .ok_or(Error::NotFound(id))?;
+    assert_eq!(item.count, 9);
+
+    // One record that cannot be read does not hold up the others.
+    db.collection::<Task>().update(id, |t| t.count = 0)?;
+    db.collection().add(&task("three"))?;
+    rusqlite::Connection::open(folder.file())?.execute_batch(
+        "UPDATE syncato_rows SET data = 7 WHERE id =
+           (SELECT min(id) FROM syncato_rows WHERE in_group <> zeroblob(16))",
+    )?;
+    let report = db.sync_with(relay)?;
+    assert_eq!((report.sent, report.damaged), (1, 1));
     Ok(())
 }
 

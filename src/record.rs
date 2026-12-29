@@ -4,14 +4,13 @@ use crate::error::Error;
 use crate::id::Id;
 use crate::value::{Field, Reader, Value, write_bytes, write_len};
 
-/// The largest a record can be, with everything in it: 1 MiB.
+/// The largest a record can be after you add or edit it, with everything in it: 1 MiB. One that grew
+/// past this when devices merged can still be made smaller.
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 const FORMAT: u8 = 1;
 /// Whether the record is in the trash. Apps cannot use names that start with `$`.
 const TRASHED: &str = "$trashed";
-/// What [`TRASHED`] adds to a record. It does not count, so a full record can still be trashed.
-const TRASHED_BYTES: usize = 4 + TRASHED.len() + 8 + 16 + 2;
 
 /// A struct that can be saved. Make one with [`record!`](crate::record!).
 pub trait Record: Sized {
@@ -110,12 +109,24 @@ impl Stored<'_> {
     }
 }
 
-/// One field and its last edit. The later edit wins when two devices changed the same field.
+/// One field and its last edit.
 #[derive(Clone, Debug, PartialEq)]
-struct Cell {
-    time: u64,
-    device: [u8; 16],
-    value: Value,
+pub struct Cell {
+    pub time: u64,
+    pub device: [u8; 16],
+    pub value: Value,
+}
+
+impl Cell {
+    /// Whether this edit wins over `other` when two devices changed the same field. The later one
+    /// does. Two different edits can only have the same time and device if a file was copied. Then
+    /// the values decide, so that every device still makes the same choice.
+    pub fn wins_over(&self, other: &Self) -> bool {
+        (self.time, self.device)
+            .cmp(&(other.time, other.device))
+            .then_with(|| self.value.order(&other.value))
+            .is_gt()
+    }
 }
 
 /// A record as it is stored.
@@ -175,9 +186,44 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn into_cells(self) -> BTreeMap<String, Cell> {
+        self.cells
+    }
+
     pub fn delete(&mut self) {
         self.deleted = true;
         self.cells.clear();
+    }
+
+    /// Adds everything that `other` has and this copy lacks. Whatever order copies are merged in,
+    /// and however often, the result is the same.
+    pub fn merge(&mut self, other: &Self) -> Result<(), Error> {
+        if self.id != other.id || self.collection != other.collection {
+            return Err(Error::Damaged);
+        }
+        if self.deleted || other.deleted {
+            self.delete();
+            return Ok(());
+        }
+        for (name, theirs) in &other.cells {
+            match self.cells.get_mut(name) {
+                Some(ours) if theirs.wins_over(ours) => *ours = theirs.clone(),
+                Some(_) => {}
+                None => {
+                    self.cells.insert(name.clone(), theirs.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every field has the same value, whoever set it and when.
+    pub fn looks_like(&self, other: &Self) -> bool {
+        self.cells.len() == other.cells.len()
+            && self.cells.iter().zip(&other.cells).all(|(ours, theirs)| {
+                ours.0 == theirs.0 && ours.1.value.order(&theirs.1.value).is_eq()
+            })
     }
 
     /// Later than every edit this record has seen, even if the clock was turned back.
@@ -206,10 +252,6 @@ impl State {
             out.extend_from_slice(&cell.time.to_be_bytes());
             out.extend_from_slice(&cell.device);
             cell.value.write(&mut out)?;
-        }
-        let extra = self.cells.get(TRASHED).map_or(0, |_| TRASHED_BYTES);
-        if out.len() > MAX_RECORD_BYTES + extra {
-            return Err(Error::TooLarge);
         }
         Ok(out)
     }
@@ -284,6 +326,70 @@ mod tests {
             }
         }
         assert!(State::from_bytes(&[bytes, vec![0]].concat()).is_err());
+        Ok(())
+    }
+
+    /// Every way in which copies of one record can differ, including edits with the same time and
+    /// device, as after copying a database file.
+    #[test]
+    fn copies_merge_to_the_same_record_in_any_order_and_however_often() -> Result<(), Error> {
+        type Edit = (&'static str, Value, u64, u8);
+        let edits: [&[Edit]; 7] = [
+            &[],
+            &[("a", Value::Int(1), 10, 1), ("b", Value::Null, 10, 1)],
+            &[("a", Value::Int(2), 10, 1)],
+            &[("a", Value::Text(String::new()), 10, 1)],
+            &[
+                ("a", Value::Int(0), 10, 2),
+                ("c", Value::Float(f64::NAN), 5, 2),
+            ],
+            &[
+                ("a", Value::Int(3), 9, 3),
+                ("$trashed", Value::Bool(true), 20, 3),
+            ],
+            &[
+                ("$trashed", Value::Bool(false), 21, 1),
+                ("c", Value::Float(-0.0), 5, 2),
+            ],
+        ];
+        let mut copies: Vec<State> = edits
+            .iter()
+            .map(|edits| {
+                let mut copy = State::new(Id::from_bytes([7; 16]), "t");
+                for (name, value, time, device) in *edits {
+                    copy.put(name, value.clone(), *time, [*device; 16]);
+                }
+                copy
+            })
+            .collect();
+        let mut deleted = copies[1].clone();
+        deleted.delete();
+        copies.push(deleted);
+
+        let merged = |mut a: State, b: &State| a.merge(b).and_then(|()| a.to_bytes().map(|_| a));
+        for a in &copies {
+            assert_eq!(merged(a.clone(), a)?.to_bytes()?, a.to_bytes()?);
+            for b in &copies {
+                let ab = merged(a.clone(), b)?;
+                assert_eq!(ab.to_bytes()?, merged(b.clone(), a)?.to_bytes()?);
+                assert_eq!(merged(ab.clone(), b)?.to_bytes()?, ab.to_bytes()?);
+                for c in &copies {
+                    let bc = merged(b.clone(), c)?;
+                    assert_eq!(
+                        merged(ab.clone(), c)?.to_bytes()?,
+                        merged(a.clone(), &bc)?.to_bytes()?
+                    );
+                }
+            }
+        }
+        let mut all = copies[0].clone();
+        copies[..7].iter().try_for_each(|copy| all.merge(copy))?;
+        assert_eq!(
+            all.cells["a"].value,
+            Value::Int(0),
+            "the higher device wins"
+        );
+        assert!(!all.trashed() && all.cells.len() == 4);
         Ok(())
     }
 
