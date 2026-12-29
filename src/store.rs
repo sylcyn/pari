@@ -8,7 +8,7 @@ pub type RowId = [u8; 16];
 /// One stored row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    /// The encrypted record.
+    /// The record as it is saved, normally encrypted.
     pub data: Vec<u8>,
     /// Where syncing stands with it, not encrypted. At most 25 bytes.
     pub mark: Vec<u8>,
@@ -22,7 +22,7 @@ pub type Work<'a> = &'a mut dyn FnMut(&mut dyn Rows) -> Result<(), Error>;
 
 /// Keeps the rows. Implement it to store records somewhere else.
 ///
-/// A store only sees encrypted records, so it can neither read nor alter one unnoticed. It can still
+/// Unless the app leaves out the encryption, a store only sees encrypted records. So it can neither read nor alter one unnoticed. It can still
 /// lose one, return an old copy, or keep one from syncing by altering its mark.
 pub trait Store: Send {
     /// Calls `work` once, to read. It must see the rows as they were at one moment. It never calls

@@ -20,14 +20,14 @@ const START_OVER: usize = 5;
 /// Stops a relay that never comes to an end. What arrived is kept, so the next sync goes on there.
 const MAX_PAGES: usize = 10_000;
 
-/// One record as a relay keeps it. The relay cannot read it.
+/// One record as a relay keeps it. Unless the app leaves out the encryption, the relay cannot read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Download {
     /// Which record it is.
     pub row: RowId,
     /// Given by the relay. Every accepted upload gets a higher number than all before it.
     pub version: u64,
-    /// The encrypted record.
+    /// The record as it is saved, normally encrypted.
     pub data: Vec<u8>,
 }
 
@@ -38,7 +38,7 @@ pub struct Upload {
     pub row: RowId,
     /// The version that this one contains and replaces, or 0 for none.
     pub replaces: u64,
-    /// The encrypted record.
+    /// The record as it is saved, normally encrypted.
     pub data: Vec<u8>,
 }
 
@@ -181,9 +181,12 @@ impl Syncato {
     /// If a newer version of your app has synced a record that this one cannot read, everything
     /// else is still sent, and the result is [`Error::UnknownFormat`].
     ///
-    /// Devices must open their databases with the same [`Key`](crate::Key).
+    /// Devices must open their databases with the same [`Key`](crate::Key). Records of a kind that is
+    /// [unencrypted](crate::record!) arrive once the app has used its [collection](Self::collection), so
+    /// do that before the first sync. Until then they count as damaged.
     pub fn sync_with(&self, transport: &mut impl Transport) -> Result<SyncReport, Error> {
         let mut report = Progress::default();
+        self.choose_wanted()?;
         for round in 0..MAX_ROUNDS {
             if round == START_OVER {
                 self.write(|rows| {
@@ -319,7 +322,7 @@ impl Syncato {
                 mark: mark(false),
                 data: row.data.clone(),
             };
-            rows.put(id, &self.group(&state.collection), row)?;
+            rows.put(id, &self.group(&state), row)?;
             return Ok(None);
         }
 
@@ -340,7 +343,7 @@ impl Syncato {
                         mark: mark(true),
                         ..row
                     };
-                    rows.put(id, &self.group(&ours.collection), row)?;
+                    rows.put(id, &self.group(&ours), row)?;
                 }
                 return Err(Error::Damaged);
             }
@@ -364,7 +367,7 @@ impl Syncato {
                 data,
             }
         };
-        rows.put(id, &self.group(&merged.collection), row)?;
+        rows.put(id, &self.group(&merged), row)?;
         if ours.as_ref().map(same_as).transpose()? == Some(true) {
             return Ok(None);
         }
@@ -486,11 +489,7 @@ impl Syncato {
             changed,
         }
         .write();
-        rows.put(
-            &upload.row,
-            &self.group(&state.collection),
-            Row { mark, ..row },
-        )
+        rows.put(&upload.row, &self.group(&state), Row { mark, ..row })
     }
 }
 

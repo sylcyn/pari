@@ -16,6 +16,9 @@ pub enum Error {
     EmptyKey,
     /// Stored data does not match what was saved.
     Damaged,
+    /// Records of this kind were saved before it became unencrypted, or the other way round. See
+    /// [`record!`](crate::record!).
+    EncryptionChanged,
     /// The file belongs to another program. Its contents were not changed.
     NotSyncato,
     /// The data was saved in a format that this version does not know.
@@ -62,6 +65,9 @@ impl fmt::Display for Error {
             Self::WrongKey => f.write_str("the file was made with another key or is damaged"),
             Self::EmptyKey => f.write_str("the key is empty"),
             Self::Damaged => f.write_str("the stored data is damaged"),
+            Self::EncryptionChanged => {
+                f.write_str("these records were saved with another choice of encryption")
+            }
             Self::NotSyncato => f.write_str("the file belongs to another program"),
             Self::UnknownFormat => {
                 f.write_str("the data is in a format this version does not know")

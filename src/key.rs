@@ -38,6 +38,17 @@ impl Key {
         Ok(Self(bytes))
     }
 
+    /// No key: everything in the database is unencrypted.
+    ///
+    /// Anyone who can reach the file or the relay can then read every record and change it unnoticed.
+    /// Damage by accident is still found. A database cannot switch between a key and no key later: copy
+    /// the records to a new one instead.
+    ///
+    /// To leave out the encryption of some records only, see [`record!`](crate::record!).
+    pub fn none() -> Self {
+        Self(Zeroizing::new([0; 32]))
+    }
+
     /// The secret bytes, for keeping in a secret store.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -52,7 +63,8 @@ impl fmt::Debug for Key {
 
 /// A key for each purpose, made from the [`Key`].
 pub struct Secrets {
-    seal: Zeroizing<[u8; 32]>,
+    /// `None` leaves out the encryption. The names are then no secret either.
+    seal: Option<Zeroizing<[u8; 32]>>,
     name: Zeroizing<[u8; 32]>,
 }
 
@@ -61,22 +73,37 @@ impl Secrets {
         // Another way of sealing needs other names here, so that no version misreads another's data.
         let derive = |purpose| Zeroizing::new(blake3::derive_key(purpose, key.as_bytes()));
         Self {
-            seal: derive("syncato.v1.seal"),
+            seal: (*key.0 != [0; 32]).then(|| derive("syncato.v1.seal")),
             name: derive("syncato.v1.name"),
         }
     }
 
     /// Stands in for `name` where storage can see it. Only the key can tell what it stands for.
     pub fn hide(&self, kind: &str, name: &[u8]) -> RowId {
+        self.hash(kind, &[], name)
+    }
+
+    pub const fn encrypt(&self) -> bool {
+        self.seal.is_some()
+    }
+
+    /// `place` must always have the same length for the same `kind`.
+    fn hash(&self, kind: &str, place: &[u8], data: &[u8]) -> [u8; 16] {
         let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(&self.name));
-        hasher.update(kind.as_bytes()).update(&[0]).update(name);
+        hasher.update(kind.as_bytes()).update(&[0]);
+        hasher.update(place).update(data);
         let mut out = [0u8; 16];
         Zeroizing::new(hasher.finalize_xof()).fill(&mut out);
         out
     }
 
     /// Encrypts `plain` for `row`. It opens nowhere else.
+    ///
+    /// Without a key it only adds a checksum. That finds damage, but anyone can make a new one.
     pub fn seal(&self, row: &RowId, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        let Some(key) = &self.seal else {
+            return Ok([&self.hash("check", row, plain), plain].concat());
+        };
         let len = u32::try_from(plain.len()).map_err(|_| Error::TooLarge)?;
         let mut padded = Vec::with_capacity(plain.len() + 4 + BUCKET);
         padded.extend_from_slice(&len.to_be_bytes());
@@ -84,19 +111,22 @@ impl Secrets {
         padded.resize(padded.len().next_multiple_of(BUCKET), 0);
 
         let nonce = random::<NONCE_LEN>()?;
-        let sealed = self
-            .cipher()
+        let sealed = cipher(key)
             .encrypt(&XNonce::from(nonce), place(row, &padded))
             .map_err(|_| Error::TooLarge)?;
         Ok([&nonce[..], &sealed].concat())
     }
 
     pub fn open(&self, row: &RowId, sealed: &[u8]) -> Result<Vec<u8>, Error> {
+        let Some(key) = &self.seal else {
+            let (check, plain) = sealed.split_first_chunk().ok_or(Error::Damaged)?;
+            let intact = *check == self.hash("check", row, plain);
+            return intact.then(|| plain.to_vec()).ok_or(Error::Damaged);
+        };
         let (nonce, body) = sealed
             .split_first_chunk::<NONCE_LEN>()
             .ok_or(Error::Damaged)?;
-        let mut plain = self
-            .cipher()
+        let mut plain = cipher(key)
             .decrypt(&XNonce::from(*nonce), place(row, body))
             .map_err(|_| Error::Damaged)?;
         let len = plain.first_chunk::<4>().ok_or(Error::Damaged)?;
@@ -109,10 +139,10 @@ impl Secrets {
         plain.drain(..4);
         Ok(plain)
     }
+}
 
-    fn cipher(&self) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new((&*self.seal).into())
-    }
+fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
+    XChaCha20Poly1305::new(key.into())
 }
 
 const fn place<'a>(row: &'a RowId, msg: &'a [u8]) -> Payload<'a, 'a> {
@@ -135,15 +165,18 @@ mod tests {
             assert!(secrets.open(&[2; 16], &sealed).is_err());
             assert!(other.open(&[1; 16], &sealed).is_err());
         }
-        let sealed = secrets.seal(&[1; 16], b"secret")?;
-        for at in 0..sealed.len() {
-            let mut damaged = sealed.clone();
-            damaged[at] ^= 1;
-            assert!(secrets.open(&[1; 16], &damaged).is_err(), "byte {at}");
-            assert!(
-                secrets.open(&[1; 16], &sealed[..at]).is_err(),
-                "length {at}"
-            );
+        let none = Secrets::new(&Key::none());
+        for secrets in [secrets, none] {
+            let sealed = secrets.seal(&[1; 16], b"secret")?;
+            assert_eq!(secrets.open(&[1; 16], &sealed)?, b"secret");
+            assert!(secrets.open(&[2; 16], &sealed).is_err());
+            for at in 0..sealed.len() {
+                let mut damaged = sealed.clone();
+                damaged[at] ^= 1;
+                assert!(secrets.open(&[1; 16], &damaged).is_err(), "byte {at}");
+                let short = secrets.open(&[1; 16], &sealed[..at]);
+                assert!(short.is_err(), "length {at}");
+            }
         }
         Ok(())
     }

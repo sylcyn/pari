@@ -17,6 +17,9 @@ pub trait Record: Sized {
     /// Where these records are kept. Give each struct its own.
     const COLLECTION: &'static str;
 
+    /// Whether these records are saved without encryption.
+    const UNENCRYPTED: bool = false;
+
     /// Every field's name and value.
     fn fields(&self) -> Vec<(&'static str, Value)>;
 
@@ -42,6 +45,28 @@ pub trait Record: Sized {
 /// type's default, and a field that this version does not know is kept. Do not rename a field or
 /// change its type: add a new one instead.
 ///
+/// # Without encryption
+///
+/// Write `unencrypted` before the name to leave out the encryption of one kind of record:
+///
+/// ```
+/// syncato::record! {
+///     pub struct Photo in unencrypted "photos" { pub title: String }
+/// }
+/// ```
+///
+/// Anyone who can reach the file or the relay can then read these records and change them unnoticed.
+/// That includes another program that syncs with [`Key::none`](crate::Key::none). All other records
+/// stay encrypted and cannot be replaced by unencrypted ones.
+///
+/// Decide this before you save the first record. Afterwards a change is
+/// [`Error::EncryptionChanged`](crate::Error::EncryptionChanged). Keep the old struct instead, declare
+/// a new one with another collection name, copy the records and delete the old ones forever. If
+/// devices have saved records with both choices,
+/// [`to_vec_partial`](crate::Query::to_vec_partial) still returns those that fit the struct.
+///
+/// # Queries
+///
 /// Queries are checked when you build, so a misspelt field is an error:
 ///
 /// ```compile_fail,E0609
@@ -57,6 +82,25 @@ pub trait Record: Sized {
 macro_rules! record {
     (
         $(#[$struct_attr:meta])*
+        $vis:vis struct $name:ident in unencrypted $collection:literal { $($fields:tt)* }
+    ) => {
+        $crate::record! {
+            @unencrypted true;
+            $(#[$struct_attr])* $vis struct $name in $collection { $($fields)* }
+        }
+    };
+    (
+        $(#[$struct_attr:meta])*
+        $vis:vis struct $name:ident in $collection:literal { $($fields:tt)* }
+    ) => {
+        $crate::record! {
+            @unencrypted false;
+            $(#[$struct_attr])* $vis struct $name in $collection { $($fields)* }
+        }
+    };
+    (
+        @unencrypted $unencrypted:literal;
+        $(#[$struct_attr:meta])*
         $vis:vis struct $name:ident in $collection:literal {
             $( $(#[$attr:meta])* $field_vis:vis $field:ident : $type:ty ),* $(,)?
         }
@@ -68,6 +112,7 @@ macro_rules! record {
 
         impl $crate::Record for $name {
             const COLLECTION: &'static str = $collection;
+            const UNENCRYPTED: bool = $unencrypted;
 
             fn fields(&self) -> ::std::vec::Vec<(&'static str, $crate::Value)> {
                 ::std::vec![$( (
@@ -136,6 +181,8 @@ pub struct State {
     pub collection: String,
     /// Deleted forever. Only this marker stays, so that no other device brings the record back.
     pub deleted: bool,
+    /// How it is saved, in a database that otherwise encrypts. Not part of the bytes.
+    pub unencrypted: bool,
     cells: BTreeMap<String, Cell>,
 }
 
@@ -145,6 +192,7 @@ impl State {
             id,
             collection: collection.to_owned(),
             deleted: false,
+            unencrypted: false,
             cells: BTreeMap::new(),
         }
     }

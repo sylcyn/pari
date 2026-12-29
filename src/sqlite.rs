@@ -10,7 +10,7 @@ use crate::store::{Each, Row, RowId, Rows, Store, Work};
 
 /// Marks the file as ours: "Sync" in ASCII.
 const APPLICATION_ID: i32 = 0x5379_6e63;
-const FORMAT: i32 = 2;
+const FORMAT: i32 = 3;
 const SCHEMA: &str = "
 CREATE TABLE syncato_rows (
     id BLOB NOT NULL PRIMARY KEY,

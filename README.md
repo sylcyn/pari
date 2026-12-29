@@ -127,6 +127,35 @@ relay behind it has to do.
   edit wins by their clocks, so a device whose clock is wrong can win or lose unfairly.
 - Moving a record to the trash does not undo edits to it. Deleting one forever does, on every device.
 
+### Leave out the encryption
+
+Everything is encrypted unless you say otherwise. You can leave it out for one kind of record, for
+example to let a server show photos:
+
+```rust
+record! {
+    pub struct Photo in unencrypted "photos" { pub title: String }
+}
+```
+
+Or for the whole database, which then needs no key:
+
+```rust
+let db = Syncato::open("todo.db", Key::none())?;
+```
+
+Anyone who can reach the file or the relay can read unencrypted records **and change them unnoticed**,
+so protect both. A program without the key can sync with the same relay by using `Key::none()`. It gets
+only the unencrypted records, and cannot replace an encrypted one.
+
+Before the first sync, call `db.collection::<Photo>()`. Unencrypted records of a kind that your app has
+never asked for are refused and count as `damaged`. They arrive with the next sync after you ask.
+
+Decide before you save the first record. To change your mind about one kind, keep the old struct, declare
+a new one with another collection name and copy the records. For a whole database, copy them to a new
+file. Readable copies stay in the file and on the relay until you delete the old records forever and
+sync.
+
 ### Change a struct later
 
 You can add and remove fields. A field that a stored record does not have reads as empty, zero, `false`
@@ -135,10 +164,11 @@ type: add a new one instead.
 
 ## What the file protects
 
-Records, field names and collection names are encrypted with XChaCha20-Poly1305. Someone who has the file
-but not the key cannot read a record, and an altered one is an error. They can see how many records there
-are, roughly how large each is and which share a collection. Deleting a record forever leaves a small
-marker behind. Two files with the same key can be recognised as such.
+Unless you [leave it out](#leave-out-the-encryption), records, field names and collection names are
+encrypted with XChaCha20-Poly1305. Someone who has the file but not the key cannot read a record, and an
+altered one is an error. They can see how many records there are, roughly how large each is and which
+share a collection. Deleting a record forever leaves a small marker behind. Two files with the same key
+can be recognised as such.
 
 They can also see which records are waiting to sync. A relay sees how large each record is and when it
 changes, but not its collection.
@@ -160,8 +190,8 @@ changes, so open and close the database before you copy.
 ## Your own storage
 
 `Syncato::in_memory` keeps nothing, which suits tests. To keep records somewhere else, implement `Store`
-and pass it to `Syncato::with_store`. A store only receives encrypted
-records and how far each one has synced.
+and pass it to `Syncato::with_store`. A store only receives encrypted records, unless you leave out the
+encryption, and how far each one has synced.
 
 Set `default-features = false` to build without SQLite and C code. This leaves out `Syncato::open`.
 

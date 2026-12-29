@@ -72,6 +72,7 @@ impl Store for Disk {
 type Screen = Arc<Mutex<BTreeMap<Id, Task>>>;
 
 struct Device {
+    key: Key,
     disk: Disk,
     db: Syncato,
     screen: Screen,
@@ -79,8 +80,8 @@ struct Device {
 }
 
 impl Device {
-    fn start(disk: Disk, skew: u64) -> Result<Self, Error> {
-        let db = Syncato::with_store(disk.clone(), Key::from_bytes([1; 32])?)?;
+    fn start(key: &Key, disk: Disk, skew: u64) -> Result<Self, Error> {
+        let db = Syncato::with_store(disk.clone(), key.clone())?;
         let screen = Screen::default();
         for item in db.collection::<Task>().query().to_vec()? {
             lock(&screen).insert(item.id(), item.into_inner());
@@ -96,6 +97,7 @@ impl Device {
             }
         });
         Ok(Self {
+            key: key.clone(),
             disk,
             db,
             screen,
@@ -219,17 +221,28 @@ impl Truth {
     }
 }
 
-fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
-    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+fn three_devices(random: &mut Random) -> Result<Vec<Device>, Error> {
+    // Leaving out the encryption must not change anything else.
+    let key = if random.one_in(3) {
+        Key::none()
+    } else {
+        Key::from_bytes([1; 32])?
+    };
     let mut devices = Vec::new();
     for skew in [0, random.below(50), random.below(100_000)] {
         let disk = Disk {
             rows: Arc::default(),
             failing: Arc::default(),
         };
-        devices.push(Device::start(disk, skew)?);
+        devices.push(Device::start(&key, disk, skew)?);
         *lock(&devices[devices.len() - 1].disk.failing) = Some(random.fork());
     }
+    Ok(devices)
+}
+
+fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut devices = three_devices(&mut random)?;
     let relay = MemoryRelay::new()?;
     let mut backup = lock(&relay.0).clone();
     let (mut truth, mut ids) = (Truth::default(), Vec::new());
@@ -295,7 +308,8 @@ fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
                         db.write(|rows| restore(db, rows, &row, &state))?;
                     }
                 }
-                devices[at] = Device::start(devices[at].disk.clone(), devices[at].skew)?;
+                let old = &devices[at];
+                devices[at] = Device::start(&old.key, old.disk.clone(), old.skew)?;
                 *lock(&devices[at].disk.failing) = failing;
                 count[3] += 1;
             }
@@ -362,11 +376,7 @@ fn restore(
     }
     let mark = crate::sync::Mark::edited(old.as_ref());
     let data = db.seal(row, &merged)?;
-    rows.put(
-        row,
-        &db.group(&state.collection),
-        crate::store::Row { data, mark },
-    )
+    rows.put(row, &db.group(state), crate::store::Row { data, mark })
 }
 
 /// What a finished sync delivered must still be on the relay.
@@ -457,8 +467,10 @@ fn devices_agree_and_lose_nothing_whatever_goes_wrong() -> Result<(), Error> {
 #[test]
 fn a_record_from_a_newer_app_is_left_alone_and_holds_up_no_edit() -> Result<(), Error> {
     let relay = &mut MemoryRelay::new()?;
+    let key = Key::from_bytes([1; 32])?;
     let device = || {
         Device::start(
+            &key,
             Disk {
                 rows: Arc::default(),
                 failing: Arc::default(),
@@ -478,7 +490,7 @@ fn a_record_from_a_newer_app_is_left_alone_and_holds_up_no_edit() -> Result<(), 
 
     let page = relay.pull(0)?;
     let row = page.records[0].row;
-    let secrets = crate::key::Secrets::new(&Key::from_bytes([1; 32])?);
+    let secrets = crate::key::Secrets::new(&key);
     let data = secrets.seal(&row, &[99, 1, 2, 3])?;
     let upload = Upload {
         row,
@@ -495,5 +507,76 @@ fn a_record_from_a_newer_app_is_left_alone_and_holds_up_no_edit() -> Result<(), 
     }
     let records = &lock(&relay.0).records;
     assert_eq!((records.len(), &records[&row].1), (2, &data));
+    Ok(())
+}
+
+crate::record! {
+    struct Photo in unencrypted "photos" { title: String }
+}
+
+/// Without a key anyone can make a valid checksum, for any record and any row.
+#[test]
+fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
+    let relay = &mut MemoryRelay::new()?;
+    let key = Key::from_bytes([1; 32])?;
+    let (from, to) = (Syncato::in_memory(key.clone())?, Syncato::in_memory(key)?);
+    let title = "a".to_owned();
+    from.collection().add(&Photo {
+        title: title.clone(),
+    })?;
+    from.collection().add(&Task {
+        title,
+        done: false,
+        priority: 0,
+    })?;
+    from.sync_with(relay)?;
+    assert_eq!(to.collection::<Photo>().query().count()?, 0);
+
+    let none = crate::key::Secrets::new(&Key::none());
+    let mut page = relay.pull(0)?;
+    page.records
+        .sort_by_key(|record| none.open(&record.row, &record.data).is_err());
+    let photo = none.open(&page.records[0].row, &page.records[0].data)?;
+    for (at, row) in [page.records[1].row, [9; 16]].into_iter().enumerate() {
+        let replaces = if at == 0 { page.records[1].version } else { 0 };
+        let data = none.seal(&row, &photo)?;
+        relay.push(
+            &page.relay,
+            &[Upload {
+                row,
+                replaces,
+                data,
+            }],
+        )?;
+    }
+    // Nor can one in an unknown format stop everyone's sync.
+    for row in [page.records[0].row, [8; 16]] {
+        let replaces = if row == [8; 16] {
+            0
+        } else {
+            page.records[0].version
+        };
+        let data = none.seal(&row, &[&[99], &photo[1..]].concat())?;
+        relay.push(
+            &page.relay,
+            &[Upload {
+                row,
+                replaces,
+                data,
+            }],
+        )?;
+    }
+    from.collection().add(&Task {
+        title: "b".into(),
+        done: false,
+        priority: 0,
+    })?;
+    let report = to.sync_with(relay)?;
+    assert_eq!((report.received, report.damaged), (0, 4));
+    from.sync_with(relay)?;
+    let report = to.sync_with(relay)?;
+    assert_eq!((report.received, report.damaged), (3, 0));
+    assert_eq!(to.collection::<Photo>().query().count()?, 1);
+    assert_eq!(to.collection::<Task>().query().count()?, 2);
     Ok(())
 }

@@ -1,6 +1,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
@@ -11,7 +12,7 @@ use crate::query::Query;
 use crate::record::{MAX_RECORD_BYTES, Record, State};
 use crate::store::{MemoryStore, Row, RowId, Rows, Store, Work};
 use crate::sync::{Mark, RelayId};
-use crate::value::{Reader, Value};
+use crate::value::{Reader, Value, write_bytes, write_len};
 
 /// Holds [`About`].
 pub const ABOUT: RowId = [0; 16];
@@ -54,6 +55,14 @@ struct Inner {
     user: Mutex<Option<ThreadId>>,
     hooks: Mutex<Vec<Hook>>,
     secrets: Secrets,
+    /// For records that are saved without encryption although there is a key. Their rows have names
+    /// that no encrypted record can have, so neither can ever stand in for the other.
+    no_secrets: Secrets,
+    /// The collections of those records, as last read from the file. Others are refused, so that a
+    /// relay cannot bring them into an app that encrypts everything.
+    unencrypted: Mutex<BTreeSet<String>>,
+    /// Those that the app has asked for. The next sync adds them.
+    wanted: Mutex<BTreeSet<&'static str>>,
     device: [u8; 16],
 }
 
@@ -100,12 +109,20 @@ impl Syncato {
             user: Mutex::new(None),
             hooks: Mutex::new(Vec::new()),
             secrets,
+            no_secrets: Secrets::new(&Key::none()),
+            unencrypted: Mutex::new(about.unencrypted),
+            wanted: Mutex::default(),
             device: about.device,
         })))
     }
 
     /// The records of one kind.
     pub fn collection<T: Record>(&self) -> Collection<T> {
+        if self.unencrypted::<T>() {
+            lock(&self.0.wanted).insert(T::COLLECTION);
+        } else {
+            lock(&self.0.wanted).remove(T::COLLECTION);
+        }
         Collection {
             db: self.clone(),
             kind: PhantomData,
@@ -160,25 +177,114 @@ impl Syncato {
         self.locked(|store| once(work, |work| store.write(work)))
     }
 
-    fn row(&self, id: Id) -> RowId {
-        self.0.secrets.hide("record", id.as_bytes())
+    /// Whether `T` needs [`Inner::no_secrets`]. Without a key, `secrets` does the same.
+    fn unencrypted<T: Record>(&self) -> bool {
+        T::UNENCRYPTED && self.0.secrets.encrypt()
     }
 
-    pub(crate) fn group(&self, collection: &str) -> RowId {
-        self.0.secrets.hide("collection", collection.as_bytes())
+    fn secrets(&self, unencrypted: bool) -> &Secrets {
+        if unencrypted {
+            &self.0.no_secrets
+        } else {
+            &self.0.secrets
+        }
+    }
+
+    fn row(&self, id: Id, unencrypted: bool) -> RowId {
+        self.secrets(unencrypted).hide("record", id.as_bytes())
+    }
+
+    fn group_named(&self, collection: &str, unencrypted: bool) -> RowId {
+        self.secrets(unencrypted)
+            .hide("collection", collection.as_bytes())
+    }
+
+    pub(crate) fn group(&self, state: &State) -> RowId {
+        self.group_named(&state.collection, state.unencrypted)
     }
 
     pub(crate) fn seal(&self, row: &RowId, state: &State) -> Result<Vec<u8>, Error> {
-        self.0.secrets.seal(row, &state.to_bytes()?)
+        self.secrets(state.unencrypted)
+            .seal(row, &state.to_bytes()?)
     }
 
-    pub(crate) fn state(&self, row: &RowId, sealed: &[u8]) -> Result<State, Error> {
-        State::from_bytes(&self.0.secrets.open(row, sealed)?)
+    /// Reads a record of any kind that this app has used.
+    pub(crate) fn state(&self, row: &RowId, data: &[u8]) -> Result<State, Error> {
+        match self.state_as(false, row, data) {
+            Err(Error::Damaged) if !lock(&self.0.unencrypted).is_empty() => {
+                let state = self.state_as(true, row, data)?;
+                if lock(&self.0.unencrypted).contains(&state.collection) {
+                    Ok(state)
+                } else {
+                    Err(Error::Damaged)
+                }
+            }
+            state => state,
+        }
+    }
+
+    fn state_as(&self, unencrypted: bool, row: &RowId, data: &[u8]) -> Result<State, Error> {
+        let mut state = match State::from_bytes(&self.secrets(unencrypted).open(row, data)?) {
+            // Anyone can make one of these, so it must not stop a sync as an encrypted one does. A
+            // new format for them needs other row names.
+            Err(Error::UnknownFormat) if unencrypted => return Err(Error::Damaged),
+            state => state?,
+        };
+        state.unencrypted = unencrypted;
+        // Without a key, anyone can put any record in any row.
+        if self.row(state.id, unencrypted) == *row {
+            Ok(state)
+        } else {
+            Err(Error::Damaged)
+        }
+    }
+
+    /// Notes in the file whether a collection is encrypted. Fails if it has records that were saved
+    /// with another choice, because they would seem to be gone.
+    fn choose(&self, collection: &str, unencrypted: bool) -> Result<(), Error> {
+        if !self.0.secrets.encrypt() {
+            return Ok(());
+        }
+        let other = self.group_named(collection, !unencrypted);
+        let check =
+            |rows: &mut dyn Rows| rows.data(&other, &mut |_, _| Err(Error::EncryptionChanged));
+        if lock(&self.0.unencrypted).contains(collection) == unencrypted {
+            return self.read(check);
+        }
+        self.write(|rows| {
+            check(rows)?;
+            let mut about = self.about(rows)?;
+            if unencrypted {
+                about.unencrypted.insert(collection.to_owned());
+                // Its records were refused until now, so the next sync fetches everything again.
+                about.since = 0;
+            } else {
+                about.unencrypted.remove(collection);
+            }
+            self.set_about(rows, &about)
+        })?;
+        self.place().map(drop)
+    }
+
+    /// Lets the unencrypted collections in that the app has asked for.
+    pub(crate) fn choose_wanted(&self) -> Result<(), Error> {
+        let wanted = lock(&self.0.wanted).clone();
+        for collection in wanted {
+            match self.choose(collection, true) {
+                // The app hears about it when it uses the collection.
+                Err(Error::EncryptionChanged) => {}
+                result => result?,
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn about(&self, rows: &mut dyn Rows) -> Result<About, Error> {
         let row = rows.get(&ABOUT)?.ok_or(Error::Damaged)?;
-        About::read(&self.0.secrets, &row.data)
+        let about = About::read(&self.0.secrets, &row.data)?;
+        // Another program may have changed it.
+        lock(&self.0.unencrypted).clone_from(&about.unencrypted);
+        Ok(about)
     }
 
     pub(crate) fn set_about(&self, rows: &mut dyn Rows, about: &About) -> Result<(), Error> {
@@ -192,45 +298,47 @@ impl Syncato {
     }
 
     /// Changes one record in one step. `change` returns what it did, or `None` for nothing.
-    fn edit(
+    fn edit<T: Record>(
         &self,
         id: Id,
-        collection: &str,
         new: bool,
         change: impl FnOnce(&mut State) -> Result<Option<ChangeKind>, Error>,
     ) -> Result<(), Error> {
-        let row = self.row(id);
+        let unencrypted = self.unencrypted::<T>();
+        let row = self.row(id, unencrypted);
+        self.choose(T::COLLECTION, T::UNENCRYPTED)?;
         let done = self.write(|rows| {
             let old = rows.get(&row)?;
             let mut state = match &old {
-                Some(old) => self.state(&row, &old.data)?,
-                None if new => State::new(id, collection),
+                Some(old) => self.state_as(unencrypted, &row, &old.data)?,
+                None if new => State::new(id, T::COLLECTION),
                 None => return Err(Error::NotFound(id)),
             };
-            if state.deleted || state.collection != collection {
+            state.unencrypted = unencrypted;
+            if state.deleted || state.collection != T::COLLECTION {
                 return Err(Error::NotFound(id));
             }
+            let before = state.clone();
             let Some(kind) = change(&mut state)? else {
                 return Ok(None);
             };
-            let plain = state.to_bytes()?;
             // Only edits count. A record can grow past this when devices merge, or in the trash.
             let edited = matches!(kind, ChangeKind::Added | ChangeKind::Updated);
-            if edited && plain.len() > MAX_RECORD_BYTES {
-                let before = old.as_ref().map(|old| self.0.secrets.open(&row, &old.data));
-                if plain.len() >= before.transpose()?.map_or(0, |before| before.len()) {
+            if edited {
+                let size = state.to_bytes()?.len();
+                if size > MAX_RECORD_BYTES && size >= before.to_bytes()?.len() {
                     return Err(Error::TooLarge);
                 }
             }
-            let data = self.0.secrets.seal(&row, &plain)?;
+            let data = self.seal(&row, &state)?;
             let mark = Mark::edited(old.as_ref());
-            rows.put(&row, &self.group(collection), Row { data, mark })?;
+            rows.put(&row, &self.group(&state), Row { data, mark })?;
             Ok(Some(kind))
         })?;
         if let Some(kind) = done {
             self.report(&Change {
                 id,
-                collection: collection.to_owned(),
+                collection: T::COLLECTION.to_owned(),
                 kind,
                 from_sync: false,
             });
@@ -269,6 +377,8 @@ pub struct About {
     pub relay: RelayId,
     /// The relay's last version that this device has seen.
     pub since: u64,
+    /// See [`Inner::unencrypted`].
+    unencrypted: BTreeSet<String>,
 }
 
 impl About {
@@ -277,6 +387,7 @@ impl About {
             device: random()?,
             relay: [0; 16],
             since: 0,
+            unencrypted: BTreeSet::new(),
         })
     }
 
@@ -290,6 +401,9 @@ impl About {
             device: from.array()?,
             relay: from.array()?,
             since: u64::from_be_bytes(from.array()?),
+            unencrypted: (0..from.len()?)
+                .map(|_| from.text())
+                .collect::<Result<_, _>>()?,
         };
         if from.0.is_empty() {
             Ok(about)
@@ -300,7 +414,11 @@ impl About {
 
     fn write(&self, secrets: &Secrets, rows: &mut dyn Rows) -> Result<(), Error> {
         let since = self.since.to_be_bytes();
-        let plain = [&self.device[..], &self.relay, &since].concat();
+        let mut plain = [&self.device[..], &self.relay, &since].concat();
+        write_len(&mut plain, self.unencrypted.len())?;
+        for name in &self.unencrypted {
+            write_bytes(&mut plain, name.as_bytes())?;
+        }
         let sealed = secrets.seal(&ABOUT, &plain)?;
         let row = Row {
             data: [&secrets.hide("key", &[])[..], &sealed].concat(),
@@ -331,7 +449,7 @@ impl<T: Record> Collection<T> {
     /// Saves a new record and returns its ID.
     pub fn add(&self, value: &T) -> Result<Id, Error> {
         let id = Id::new()?;
-        self.db.edit(id, T::COLLECTION, true, |state| {
+        self.db.edit::<T>(id, true, |state| {
             state.set(value.fields(), now_ms(), self.db.0.device)?;
             Ok(Some(ChangeKind::Added))
         })?;
@@ -340,11 +458,13 @@ impl<T: Record> Collection<T> {
 
     /// Reads a record. `None` if it does not exist, is in the trash or was deleted.
     pub fn get(&self, id: Id) -> Result<Option<Item<T>>, Error> {
-        let row = self.db.row(id);
+        let unencrypted = self.db.unencrypted::<T>();
+        let row = self.db.row(id, unencrypted);
+        self.db.choose(T::COLLECTION, T::UNENCRYPTED)?;
         let Some(found) = self.db.read(|rows| rows.get(&row))? else {
             return Ok(None);
         };
-        let state = self.db.state(&row, &found.data)?;
+        let state = self.db.state_as(unencrypted, &row, &found.data)?;
         if state.deleted || state.trashed() || state.collection != T::COLLECTION {
             return Ok(None);
         }
@@ -356,7 +476,7 @@ impl<T: Record> Collection<T> {
     /// Using the database inside `edit` is an error. Do not use another one there either: two
     /// threads that do so could wait for each other forever.
     pub fn update(&self, id: Id, edit: impl FnOnce(&mut T)) -> Result<(), Error> {
-        self.db.edit(id, T::COLLECTION, false, |state| {
+        self.db.edit::<T>(id, false, |state| {
             if state.trashed() {
                 return Err(Error::NotFound(id));
             }
@@ -371,9 +491,8 @@ impl<T: Record> Collection<T> {
     ///
     /// A record that was moved to the trash meanwhile stays there, with your changes.
     pub fn save(&self, item: &mut Item<T>) -> Result<(), Error> {
-        self.db.edit(item.id, T::COLLECTION, false, |state| {
-            self.set(state, item.changes())
-        })?;
+        self.db
+            .edit::<T>(item.id, false, |state| self.set(state, item.changes()))?;
         item.saved = item.value.fields();
         Ok(())
     }
@@ -401,7 +520,7 @@ impl<T: Record> Collection<T> {
     }
 
     fn set_trashed(&self, id: Id, trashed: bool, kind: ChangeKind) -> Result<(), Error> {
-        self.db.edit(id, T::COLLECTION, false, |state| {
+        self.db.edit::<T>(id, false, |state| {
             let changed = state.set_trashed(trashed, now_ms(), self.db.0.device);
             Ok(changed.then_some(kind))
         })
@@ -409,7 +528,7 @@ impl<T: Record> Collection<T> {
 
     /// Deletes a record, whether or not it is in the trash. This cannot be undone.
     pub fn delete_forever(&self, id: Id) -> Result<(), Error> {
-        self.db.edit(id, T::COLLECTION, false, |state| {
+        self.db.edit::<T>(id, false, |state| {
             state.delete();
             Ok(Some(ChangeKind::Deleted))
         })
@@ -423,22 +542,29 @@ impl<T: Record> Collection<T> {
     /// Every record that is or is not in the trash, oldest first, and an error for each that could
     /// not be read.
     pub(crate) fn load(&self, trashed: bool) -> Result<(Vec<Item<T>>, Vec<Error>), Error> {
-        let mut found = Vec::new();
+        let unencrypted = self.db.unencrypted::<T>();
+        let group = self.db.group_named(T::COLLECTION, unencrypted);
+        let (mut found, mut errors) = (Vec::new(), Vec::new());
+        match self.db.choose(T::COLLECTION, T::UNENCRYPTED) {
+            // Those saved with this choice can still be read, for example to copy them.
+            Err(Error::EncryptionChanged) => errors.push(Error::EncryptionChanged),
+            result => result?,
+        }
         self.db.read(|rows| {
-            rows.data(&self.db.group(T::COLLECTION), &mut |row, sealed| {
+            rows.data(&group, &mut |row, sealed| {
                 found.push((row, sealed.to_vec()));
                 Ok(())
             })
         })?;
         let read = |row: &RowId, sealed: &[u8]| {
-            let state = self.db.state(row, sealed)?;
+            let state = self.db.state_as(unencrypted, row, sealed)?;
             if state.collection != T::COLLECTION {
                 return Err(Error::Damaged);
             }
             let wanted = !state.deleted && state.trashed() == trashed;
             wanted.then(|| Item::new(&state)).transpose()
         };
-        let (mut items, mut errors) = (Vec::with_capacity(found.len()), Vec::new());
+        let mut items = Vec::with_capacity(found.len());
         for (row, sealed) in found {
             match read(&row, &sealed) {
                 Ok(item) => items.extend(item),
