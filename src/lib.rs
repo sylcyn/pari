@@ -1,0 +1,49 @@
+//! Encrypted records that work offline, built to sync between one person's devices.
+//!
+//! Start with [`Syncato`]:
+//!
+//! ```
+//! use syncato::{Key, Syncato, record};
+//!
+//! record! {
+//!     pub struct Task in "tasks" {
+//!         pub title: String,
+//!         pub done: bool,
+//!         pub due: Option<i64>,
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), syncato::Error> {
+//! let db = Syncato::in_memory(Key::generate()?)?;
+//! let tasks = db.collection::<Task>();
+//!
+//! let id = tasks.add(&Task { title: "Buy milk".into(), done: false, due: None })?;
+//! tasks.update(id, |t| t.title = "Buy oat milk".into())?;
+//!
+//! let open = tasks.query().filter(|t| !t.done).order_by(|t| t.due).to_vec()?;
+//! assert_eq!(open[0].title, "Buy oat milk");
+//! # Ok(())
+//! # }
+//! ```
+
+mod db;
+mod error;
+mod id;
+mod key;
+mod query;
+mod record;
+#[cfg(feature = "sqlite")]
+mod sqlite;
+mod store;
+mod value;
+
+pub use db::{Change, ChangeKind, Collection, Item, Syncato};
+pub use error::Error;
+pub use id::Id;
+pub use key::Key;
+pub use query::Query;
+pub use record::{MAX_RECORD_BYTES, Record, Stored};
+#[cfg(feature = "sqlite")]
+pub use sqlite::SqliteStore;
+pub use store::{Each, Edit, MemoryStore, RowId, Store};
+pub use value::{Field, Value};

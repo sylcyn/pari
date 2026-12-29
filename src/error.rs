@@ -1,0 +1,82 @@
+use core::fmt;
+
+use crate::id::Id;
+
+/// What can go wrong.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The record does not exist here, is in another collection or was deleted forever. `update`
+    /// also reports this for a record in the trash.
+    NotFound(Id),
+    /// The file was made with another key, or the part that shows this is damaged. Nothing was
+    /// changed.
+    WrongKey,
+    /// The key is all zeros. It is not a key, but an empty record in a secret store.
+    EmptyKey,
+    /// Stored data does not match what was saved.
+    Damaged,
+    /// The file belongs to another program. Its contents were not changed.
+    NotSyncato,
+    /// The data was saved in a format that this version does not know.
+    UnknownFormat,
+    /// A stored field does not fit the type in the struct.
+    WrongType {
+        /// The record.
+        id: Id,
+        /// The field's name.
+        field: String,
+    },
+    /// A field name is empty or starts with `$`.
+    InvalidName(String),
+    /// The record is larger than [`MAX_RECORD_BYTES`](crate::MAX_RECORD_BYTES).
+    TooLarge,
+    /// The database was used inside a closure that was changing it.
+    Busy,
+    /// The system has no secure random numbers.
+    NoRandomNumbers,
+    /// The text is not an [`Id`].
+    InvalidId,
+    /// Reading or writing the store failed.
+    Store(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl Error {
+    /// For a [`Store`](crate::Store) of your own.
+    pub fn store(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Store(cause.into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "record {id} was not found"),
+            Self::WrongKey => f.write_str("the file was made with another key or is damaged"),
+            Self::EmptyKey => f.write_str("the key is empty"),
+            Self::Damaged => f.write_str("the stored data is damaged"),
+            Self::NotSyncato => f.write_str("the file belongs to another program"),
+            Self::UnknownFormat => {
+                f.write_str("the data is in a format this version does not know")
+            }
+            Self::WrongType { id, field } => {
+                write!(f, "field `{field}` of record {id} has another type")
+            }
+            Self::InvalidName(name) => write!(f, "`{name}` cannot be a field name"),
+            Self::TooLarge => f.write_str("the record is too large"),
+            Self::Busy => f.write_str("the database was used inside a change to it"),
+            Self::NoRandomNumbers => f.write_str("the system has no secure random numbers"),
+            Self::InvalidId => f.write_str("not a record ID"),
+            Self::Store(cause) => write!(f, "storage failed: {cause}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(cause) => Some(&**cause),
+            _ => None,
+        }
+    }
+}
