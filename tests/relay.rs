@@ -583,3 +583,52 @@ fn a_backup_taken_right_after_a_crash_has_everything() -> Result {
     assert_eq!(titles(&copies)?, ["a"]);
     Ok(())
 }
+
+/// The steps in the README.
+#[test]
+fn a_backup_from_before_a_new_key_does_not_let_a_lost_device_in() -> Result {
+    let folder = Folder::new()?;
+    let (file, copy) = (folder.file("relay.db"), folder.file("backup.db"));
+    let (name, copy_name) = (file.to_str().ok_or("name")?, copy.to_str().ok_or("name")?);
+    let program = Program::start(&file, "127.0.0.1:0")?;
+    let at = program.1.to_string();
+    let link = |file: &str| -> Result<String> {
+        let link = folder.file(file);
+        let to = link.to_str().ok_or("name")?;
+        let add = ["add", name, "todo", "phone", "--address", &at, "--link", to];
+        assert!(command(&add)?.0);
+        Ok(std::fs::read_to_string(&link)?.trim().to_owned())
+    };
+    let ((phone, tasks), (lost, copies)) = (device()?, device()?);
+    phone.connect(&link("first")?)?;
+    tasks.add(&task("before"))?;
+    phone.sync()?;
+    let mut invite = phone.invite()?;
+    let mut joining = lost.join(invite.code(), "lost")?;
+    let wait = Duration::from_secs(10);
+    invite.wait(wait)?.ok_or("no request")?.approve()?;
+    assert!(joining.wait(wait)?);
+    lost.sync()?;
+    assert!(command(&["backup", name, copy_name])?.0);
+    phone.replace_key()?;
+    tasks.add(&task("after"))?;
+    phone.sync()?;
+
+    drop(program);
+    for end in ["", "-wal", "-shm"] {
+        drop(std::fs::remove_file(format!("{name}{end}")));
+    }
+    std::fs::copy(&copy, &file)?;
+    for device in ["lost", "phone"] {
+        assert!(command(&["remove", name, "todo", device])?.0);
+    }
+    let link = link("second")?;
+    let _program = Program::start(&file, &at)?;
+    assert!(matches!(lost.sync(), Err(Error::NotAllowed)));
+    phone.connect(&link)?;
+    phone.replace_key()?;
+    assert!(matches!(lost.sync(), Err(Error::NotAllowed)));
+    assert_eq!(titles(&tasks)?, ["after", "before"]);
+    assert_eq!(titles(&copies)?, ["before"]);
+    Ok(())
+}

@@ -430,6 +430,13 @@ impl Pari {
                 data,
             }
         };
+        if ours
+            .as_ref()
+            .is_some_and(|ours| ours.collection != merged.collection)
+        {
+            // `put` does not move a row to another group.
+            rows.remove(id)?;
+        }
         rows.put(id, &self.group(&merged), row)?;
         if ours.as_ref().map(same_as).transpose()? == Some(true) {
             return Ok(None);

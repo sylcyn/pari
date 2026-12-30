@@ -258,10 +258,13 @@ To restore a backup:
 
 1. Stop the relay and move `relay.db`, `relay.db-wal` and `relay.db-shm` away, if they exist. An old
    `-wal` file would damage the backup.
-2. Copy the backup to `relay.db` and start the relay. Your devices notice what it lacks and send it.
+2. Copy the backup to `relay.db`, but do not start the relay yet.
 3. Run `pari-relay list relay.db`. A device that you removed after the backup is back, so remove it
    again. One that you added since has to be added again.
-4. If you replaced the key after the backup, replace it again on the device that did so.
+4. If you replaced the key after the backup, the old logins are back too. Also remove the device that
+   replaced the key, and use `pari-relay add` to give it a new link.
+5. Start the relay. Your devices notice what it lacks and send it. After step 4, first call `connect` with
+   the new link on that device, then `replace_key`, and add the others again.
 
 If the relay runs in a virtual machine that you set back to a snapshot, restart the relay in it.
 

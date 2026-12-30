@@ -318,6 +318,18 @@ fn only_the_owner_can_read_a_new_file() -> Result {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_to_nowhere_is_not_followed() -> Result {
+    let folder = Folder::new()?;
+    let target = folder.file().with_file_name("elsewhere");
+    std::fs::create_dir_all(folder.0.join("data"))?;
+    std::os::unix::fs::symlink(&target, folder.file())?;
+    assert!(Pari::open(folder.file(), key()?).is_err());
+    assert!(!target.exists());
+    Ok(())
+}
+
 #[test]
 fn a_missing_key_check_is_damage_and_not_a_new_file() -> Result {
     let folder = Folder::new()?;

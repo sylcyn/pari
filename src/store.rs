@@ -117,7 +117,9 @@ impl Rows for MemoryRows<'_> {
     }
 
     fn put(&mut self, id: &RowId, group: &RowId, row: Row) -> Result<(), Error> {
-        let old = self.rows.insert(*id, (*group, row));
+        // A row stays in its group, as in a file.
+        let group = self.rows.get(id).map_or(*group, |(group, _)| *group);
+        let old = self.rows.insert(*id, (group, row));
         self.undo.push((*id, old));
         Ok(())
     }

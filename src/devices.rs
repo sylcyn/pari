@@ -546,6 +546,7 @@ hidden!(Invite, JoinRequest, Joining, RecoveryCode);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::State;
     use crate::sync::{Checkpoint, Transport, Upload};
 
     #[test]
@@ -714,6 +715,40 @@ mod tests {
         phone.connect(&link)?;
         assert_eq!(phone.key()?.as_bytes(), shared.as_bytes());
         drop(host);
+        Ok(())
+    }
+
+    /// A lost device can put a record with the same ID in another collection.
+    #[test]
+    fn a_lost_device_cannot_move_a_record_to_stop_a_new_key() -> Result<(), Error> {
+        for collection in ["another", "zoo"] {
+            let (phone, lost) = serve("todo")?;
+            let notes = phone.collection();
+            let id = notes.add(&Note { text: "a".into() })?;
+            phone.sync()?;
+            let stolen = Secrets::new(&phone.key()?);
+            let row = stolen.hide("record", id.as_bytes());
+            let data = stolen.seal(&row, &State::new(id, collection).to_bytes()?)?;
+            let upload = Upload {
+                row,
+                replaces: 1,
+                data,
+            };
+            Relay::new(&lost)?.push(&Checkpoint::default(), &[upload])?;
+
+            // Either copy may win, but every device has to agree.
+            let kept = usize::from(collection < "notes");
+            assert_eq!(phone.sync()?.damaged, 0);
+            assert_eq!(notes.query().count()?, kept);
+            notes.add(&Note { text: "b".into() })?;
+            phone.replace_key()?;
+            assert!(matches!(
+                Relay::new(&lost)?.pull(&Checkpoint::default(), 0),
+                Err(Error::NotAllowed)
+            ));
+            phone.sync()?;
+            assert_eq!(notes.query().count()?, kept + 1);
+        }
         Ok(())
     }
 

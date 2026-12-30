@@ -252,8 +252,16 @@ impl State {
     /// Adds everything that `other` has and this copy lacks. Whatever order copies are merged in,
     /// and however often, the result is the same.
     pub fn merge(&mut self, other: &Self) -> Result<(), Error> {
-        if self.id != other.id || self.collection != other.collection {
+        if self.id != other.id {
             return Err(Error::Damaged);
+        }
+        // Only a changed app makes one record in two collections. An error would keep every other
+        // device from ever replacing its copy, so one of the two always wins.
+        if self.collection != other.collection {
+            if self.collection < other.collection {
+                *self = other.clone();
+            }
+            return Ok(());
         }
         if self.deleted || other.deleted {
             self.delete();
@@ -460,6 +468,12 @@ mod tests {
         let mut deleted = copies[1].clone();
         deleted.delete();
         copies.push(deleted);
+        // Only a changed app makes these.
+        for collection in ["s", "u"] {
+            let mut moved = copies[3].clone();
+            moved.collection = collection.to_owned();
+            copies.push(moved);
+        }
 
         let merged = |mut a: State, b: &State| a.merge(b).and_then(|()| a.to_bytes().map(|_| a));
         for a in &copies {

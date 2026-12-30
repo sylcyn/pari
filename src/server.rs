@@ -3,7 +3,7 @@ use core::fmt;
 use std::io::ErrorKind;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -260,15 +260,19 @@ impl RelayServer {
                     continue;
                 }
             };
-            let (own, stream) = (shared.clone(), Arc::new(stream));
+            let stream = Arc::new(stream);
+            // Before there is a thread for it, so that callers cannot start more than there are seats.
+            shared.2.welcome(&stream);
+            let (own, caller) = (shared.clone(), stream.clone());
             let talk = move || {
                 let (server, keys, seats, on_error) = &*own;
-                seats.welcome(&stream);
+                let stream = caller;
                 // An error here ends the connection. The device tries again.
                 drop(server.talk(&stream, keys, seats, on_error));
                 seats.forget(&stream);
             };
             if let Err(e) = thread::Builder::new().spawn(talk) {
+                shared.2.forget(&stream);
                 shared.3(&Error::relay(e));
             }
         }
@@ -655,10 +659,11 @@ fn recover(tx: &Transaction<'_>, caller: &PublicKey, order: &Order) -> Result<Ve
     let Order::Recover(device, name) = order else {
         return Ok(vec![sealed]);
     };
-    let sql = "UPDATE recovery SET setter = ?2 WHERE space = ?1";
-    tx.execute(sql, params![space, device])?;
     // The new phone may well have the name of the lost one. If it is there already, it only asks again.
+    // The code then stays with the device that set it, and goes when that one is removed.
     if space_of(tx, device).is_err() {
+        let sql = "UPDATE recovery SET setter = ?2 WHERE space = ?1";
+        tx.execute(sql, params![space, device])?;
         remove(tx, space, name)?;
     }
     admit(tx, space, device, name, Rights::Manage)?;
@@ -785,25 +790,34 @@ const fn gone(kind: ErrorKind) -> bool {
 /// Who is connected right now.
 #[derive(Default)]
 struct Seats {
-    /// Oldest first.
+    /// Oldest first. All but the last [`MAX_STRANGERS`] were hung up on, and their threads are ending.
     strangers: Mutex<Vec<Arc<TcpStream>>>,
+    left: Condvar,
     devices: Mutex<Vec<PublicKey>>,
 }
 
 struct Seat<'a>(&'a Seats, PublicKey);
 
 impl Seats {
+    /// Hangs up on the oldest stranger if there are too many. Waits if many of those are still ending.
     fn welcome(&self, stranger: &Arc<TcpStream>) {
         let mut strangers = lock(&self.strangers);
-        if strangers.len() >= MAX_STRANGERS {
+        while strangers.len() >= 2 * MAX_STRANGERS {
+            strangers = self
+                .left
+                .wait(strangers)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if let Some(oldest) = strangers.len().checked_sub(MAX_STRANGERS) {
             // Its thread notices and ends.
-            drop(strangers.remove(0).shutdown(Shutdown::Both));
+            drop(strangers[oldest].shutdown(Shutdown::Both));
         }
         strangers.push(stranger.clone());
     }
 
     fn forget(&self, stranger: &Arc<TcpStream>) {
         lock(&self.strangers).retain(|other| !Arc::ptr_eq(other, stranger));
+        self.left.notify_one();
     }
 
     /// `None` if the device has too many connections.
@@ -839,6 +853,7 @@ impl fmt::Debug for RelayServer {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::Read as _;
 
     use super::*;
     use crate::id::TEST_CLOCK;
@@ -1221,6 +1236,59 @@ mod tests {
             assert!(result.is_err_and(|e| !e.to_string().contains(['\n', '\u{202e}'])));
         }
         add("one more").map(drop)
+    }
+
+    #[test]
+    fn a_flood_of_strangers_waits_for_seats() -> Result<(), Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(Error::relay)?;
+        let address = listener.local_addr().map_err(Error::relay)?;
+        let (seats, mut callers) = (Arc::new(Seats::default()), Vec::new());
+        let mut call = || -> Result<_, Error> {
+            callers.push(TcpStream::connect(address).map_err(Error::relay)?);
+            Ok(Arc::new(listener.accept().map_err(Error::relay)?.0))
+        };
+        let mut inside = Vec::new();
+        for _ in 0..2 * MAX_STRANGERS {
+            let stranger = call()?;
+            seats.welcome(&stranger);
+            inside.push(stranger);
+        }
+        let (one_more, free) = (call()?, seats.clone());
+        let waits = thread::spawn(move || free.welcome(&one_more));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!waits.is_finished());
+        seats.forget(&inside[0]);
+        assert!(waits.join().is_ok());
+
+        // The oldest were hung up on, and the newest were not.
+        for stranger in &inside {
+            let wait = Some(Duration::from_millis(1));
+            stranger.set_read_timeout(wait).map_err(Error::relay)?;
+        }
+        let ended = |stranger: &Arc<TcpStream>| matches!((&**stranger).read(&mut [0]), Ok(0));
+        assert!(inside[..=MAX_STRANGERS].iter().all(ended));
+        assert!(!inside[MAX_STRANGERS + 1..].iter().any(ended));
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_device_does_not_keep_the_recovery_code() -> Result<(), Error> {
+        let server = RelayServer::in_memory()?;
+        server.start()?;
+        let (removed, laptop, code) = ([1; 32], [2; 32], [3; 32]);
+        server.write(|tx| {
+            tx.execute("INSERT INTO spaces (name) VALUES ('todo')", [])?;
+            let space = tx.last_insert_rowid();
+            admit(tx, space, &removed, "removed", Rights::Manage)?;
+            admit(tx, space, &laptop, "laptop", Rights::Manage)
+        })?;
+        server.obey(&removed, Order::SetRecovery(code, vec![0; 64]))?;
+        // It must not pass its code on to a device that stays.
+        server.obey(&code, Order::Recover(laptop, "laptop".into()))?;
+        server.obey(&laptop, Order::Remove("removed".into()))?;
+        let back = server.obey(&code, Order::Recover([4; 32], "back".into()));
+        assert!(matches!(back, Err(Error::NotAllowed)), "{back:?}");
+        Ok(())
     }
 
     #[test]
