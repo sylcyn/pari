@@ -1,4 +1,11 @@
-# Syncato
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sylcyn/syncato/main/.github/syncato-white.svg">
+    <img src="https://raw.githubusercontent.com/sylcyn/syncato/main/.github/syncato-black.svg" alt="" width="160">
+  </picture>
+  <br>
+  Syncato
+</h1>
 
 Syncato keeps an application's records in an encrypted file that works offline, and merges the changes
 that one person makes on several devices. It needs no accounts.
