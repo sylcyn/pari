@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
+use zeroize::Zeroizing;
+
 use crate::error::Error;
 use crate::id::{Id, now_ms};
 use crate::key::{Key, Secrets, random};
@@ -49,18 +51,71 @@ pub enum ChangeKind {
 
 type Hook = Arc<dyn Fn(&Syncato, &Change) + Send + Sync>;
 
-struct Inner {
-    store: Mutex<Box<dyn Store>>,
-    /// The thread that is using the store.
+/// Lets one thread at a time use something. The standard mutex could hang if the same thread came back
+/// for it, so that is an error instead.
+struct Gate<T: ?Sized> {
+    /// The thread that is inside.
     user: Mutex<Option<ThreadId>>,
+    value: Mutex<T>,
+}
+
+impl<T> Gate<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            user: Mutex::new(None),
+            value: Mutex::new(value),
+        }
+    }
+
+    /// Whether this thread is using it.
+    #[cfg(feature = "relay")]
+    fn is_mine(&self) -> bool {
+        *lock(&self.user) == Some(thread::current().id())
+    }
+
+    fn enter<R>(&self, f: impl FnOnce(&mut T) -> Result<R, Error>) -> Result<R, Error> {
+        struct Leave<'a>(&'a Mutex<Option<ThreadId>>);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                *lock(self.0) = None;
+            }
+        }
+
+        let me = Some(thread::current().id());
+        if *lock(&self.user) == me {
+            return Err(Error::Busy);
+        }
+        let mut value = lock(&self.value);
+        *lock(&self.user) = me;
+        let _leave = Leave(&self.user);
+        f(&mut value)
+    }
+}
+
+/// What every use of the store has to know first. Another program may change it at any time.
+struct Current {
+    /// The row that this was read from.
+    about: Vec<u8>,
+    /// Made from the key that this person's devices share.
+    secrets: Arc<Secrets>,
+    /// The collections that are saved without encryption although there is a key. Others are refused,
+    /// so that a relay cannot bring them into an app that encrypts everything.
+    unencrypted: BTreeSet<String>,
+}
+
+struct Inner {
+    store: Gate<Box<dyn Store>>,
+    /// The connection that [`Syncato::sync`] uses, and the link that it was made from.
+    #[cfg(feature = "relay")]
+    relay: Gate<Option<(Zeroizing<String>, crate::Relay)>>,
     hooks: Mutex<Vec<Hook>>,
-    secrets: Secrets,
-    /// For records that are saved without encryption although there is a key. Their rows have names
-    /// that no encrypted record can have, so neither can ever stand in for the other.
-    no_secrets: Secrets,
-    /// The collections of those records, as last read from the file. Others are refused, so that a
-    /// relay cannot bring them into an app that encrypts everything.
-    unencrypted: Mutex<BTreeSet<String>>,
+    /// Made from the key that opens this file. Only [`About`] needs it.
+    own: Secrets,
+    /// Only changes while the store is in use, see [`Syncato::refresh`].
+    current: Mutex<Current>,
+    /// For the records in [`Current::unencrypted`]. Their rows have names that no encrypted record can
+    /// have, so neither can ever stand in for the other.
+    no_secrets: Arc<Secrets>,
     /// Those that the app has asked for. The next sync adds them.
     wanted: Mutex<BTreeSet<&'static str>>,
     device: [u8; 16],
@@ -91,13 +146,13 @@ impl Syncato {
     // Taking the key by value lets it be wiped as soon as it has been used.
     #[allow(clippy::needless_pass_by_value)]
     pub fn with_store(mut store: impl Store + 'static, key: Key) -> Result<Self, Error> {
-        let secrets = Secrets::new(&key);
-        let mut about = About::new()?;
+        let own = Secrets::new(&key);
+        let mut about = About::new(key)?;
         store.write(&mut |rows| {
             if let Some(row) = rows.get(&ABOUT)? {
-                about = About::read(&secrets, &row.data)?;
+                about = About::read(&own, &row.data)?;
             } else if rows.is_empty()? {
-                about.write(&secrets, rows)?;
+                about.write(&own, rows)?;
             } else {
                 // It is always the first row. Without it, any key would seem to fit.
                 return Err(Error::Damaged);
@@ -105,12 +160,18 @@ impl Syncato {
             Ok(())
         })?;
         Ok(Self(Arc::new(Inner {
-            store: Mutex::new(Box::new(store)),
-            user: Mutex::new(None),
+            store: Gate::new(Box::new(store)),
+            #[cfg(feature = "relay")]
+            relay: Gate::new(None),
             hooks: Mutex::new(Vec::new()),
-            secrets,
-            no_secrets: Secrets::new(&Key::none()),
-            unencrypted: Mutex::new(about.unencrypted),
+            own,
+            // Empty, so that the first use reads the row again.
+            current: Mutex::new(Current {
+                about: Vec::new(),
+                secrets: Arc::new(Secrets::new(&about.key)),
+                unencrypted: about.unencrypted,
+            }),
+            no_secrets: Arc::new(Secrets::new(&Key::none())),
             wanted: Mutex::default(),
             device: about.device,
         })))
@@ -141,24 +202,19 @@ impl Syncato {
         lock(&self.0.hooks).push(Arc::new(hook));
     }
 
-    /// Runs `f` with the store. The standard mutex could hang if the same thread came back for it,
-    /// so that is an error instead.
-    fn locked<R>(&self, f: impl FnOnce(&mut dyn Store) -> Result<R, Error>) -> Result<R, Error> {
-        struct Leave<'a>(&'a Mutex<Option<ThreadId>>);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                *lock(self.0) = None;
-            }
+    /// Notices what another program changed. Inside `read` and `write`, everything that depends on the
+    /// key is then right for the rows that are there.
+    fn refresh(&self, rows: &mut dyn Rows) -> Result<(), Error> {
+        let row = rows.get(&ABOUT)?.ok_or(Error::Damaged)?;
+        if lock(&self.0.current).about != row.data {
+            let about = About::read(&self.0.own, &row.data)?;
+            *lock(&self.0.current) = Current {
+                about: row.data,
+                secrets: Arc::new(Secrets::new(&about.key)),
+                unencrypted: about.unencrypted,
+            };
         }
-
-        let me = Some(thread::current().id());
-        if *lock(&self.0.user) == me {
-            return Err(Error::Busy);
-        }
-        let mut store = lock(&self.0.store);
-        *lock(&self.0.user) = me;
-        let _leave = Leave(&self.0.user);
-        f(&mut **store)
+        Ok(())
     }
 
     /// Reads the store in one step.
@@ -166,7 +222,9 @@ impl Syncato {
         &self,
         work: impl FnOnce(&mut dyn Rows) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        self.locked(|store| once(work, |work| store.read(work)))
+        let work = |rows: &mut dyn Rows| self.refresh(rows).and_then(|()| work(rows));
+        let store = &self.0.store;
+        store.enter(|store| once(work, |work| store.read(work)))
     }
 
     /// Changes the store in one step.
@@ -174,20 +232,32 @@ impl Syncato {
         &self,
         work: impl FnOnce(&mut dyn Rows) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        self.locked(|store| once(work, |work| store.write(work)))
+        let work = |rows: &mut dyn Rows| self.refresh(rows).and_then(|()| work(rows));
+        let store = &self.0.store;
+        store.enter(|store| once(work, |work| store.write(work)))
     }
 
-    /// Whether `T` needs [`Inner::no_secrets`]. Without a key, `secrets` does the same.
+    /// Whether the database has a key.
+    pub(crate) fn encrypts(&self) -> bool {
+        self.0.own.encrypt()
+    }
+
+    /// Whether `T` needs [`Inner::no_secrets`]. Without a key, the others do the same.
     fn unencrypted<T: Record>(&self) -> bool {
-        T::UNENCRYPTED && self.0.secrets.encrypt()
+        T::UNENCRYPTED && self.encrypts()
     }
 
-    fn secrets(&self, unencrypted: bool) -> &Secrets {
+    /// Call it, and what uses it, inside `read` or `write`. Elsewhere the key may just have changed.
+    fn secrets(&self, unencrypted: bool) -> Arc<Secrets> {
         if unencrypted {
-            &self.0.no_secrets
+            self.0.no_secrets.clone()
         } else {
-            &self.0.secrets
+            lock(&self.0.current).secrets.clone()
         }
+    }
+
+    fn accepts(&self, collection: &str) -> bool {
+        lock(&self.0.current).unencrypted.contains(collection)
     }
 
     fn row(&self, id: Id, unencrypted: bool) -> RowId {
@@ -210,10 +280,10 @@ impl Syncato {
 
     /// Reads a record of any kind that this app has used.
     pub(crate) fn state(&self, row: &RowId, data: &[u8]) -> Result<State, Error> {
-        match self.state_as(false, row, data) {
-            Err(Error::Damaged) if !lock(&self.0.unencrypted).is_empty() => {
-                let state = self.state_as(true, row, data)?;
-                if lock(&self.0.unencrypted).contains(&state.collection) {
+        match state_as(&self.secrets(false), false, row, data) {
+            Err(Error::Damaged) if self.encrypts() => {
+                let state = state_as(&self.0.no_secrets, true, row, data)?;
+                if self.accepts(&state.collection) {
                     Ok(state)
                 } else {
                     Err(Error::Damaged)
@@ -223,32 +293,17 @@ impl Syncato {
         }
     }
 
-    fn state_as(&self, unencrypted: bool, row: &RowId, data: &[u8]) -> Result<State, Error> {
-        let mut state = match State::from_bytes(&self.secrets(unencrypted).open(row, data)?) {
-            // Anyone can make one of these, so it must not stop a sync as an encrypted one does. A
-            // new format for them needs other row names.
-            Err(Error::UnknownFormat) if unencrypted => return Err(Error::Damaged),
-            state => state?,
-        };
-        state.unencrypted = unencrypted;
-        // Without a key, anyone can put any record in any row.
-        if self.row(state.id, unencrypted) == *row {
-            Ok(state)
-        } else {
-            Err(Error::Damaged)
-        }
-    }
-
     /// Notes in the file whether a collection is encrypted. Fails if it has records that were saved
     /// with another choice, because they would seem to be gone.
     fn choose(&self, collection: &str, unencrypted: bool) -> Result<(), Error> {
-        if !self.0.secrets.encrypt() {
+        if !self.encrypts() {
             return Ok(());
         }
-        let other = self.group_named(collection, !unencrypted);
-        let check =
-            |rows: &mut dyn Rows| rows.data(&other, &mut |_, _| Err(Error::EncryptionChanged));
-        if lock(&self.0.unencrypted).contains(collection) == unencrypted {
+        let check = |rows: &mut dyn Rows| {
+            let other = self.group_named(collection, !unencrypted);
+            rows.data(&other, &mut |_, _| Err(Error::EncryptionChanged))
+        };
+        if self.accepts(collection) == unencrypted {
             return self.read(check);
         }
         self.write(|rows| {
@@ -281,19 +336,110 @@ impl Syncato {
 
     pub(crate) fn about(&self, rows: &mut dyn Rows) -> Result<About, Error> {
         let row = rows.get(&ABOUT)?.ok_or(Error::Damaged)?;
-        let about = About::read(&self.0.secrets, &row.data)?;
-        // Another program may have changed it.
-        lock(&self.0.unencrypted).clone_from(&about.unencrypted);
-        Ok(about)
+        About::read(&self.0.own, &row.data)
     }
 
     pub(crate) fn set_about(&self, rows: &mut dyn Rows, about: &About) -> Result<(), Error> {
-        about.write(&self.0.secrets, rows)
+        about.write(&self.0.own, rows)
     }
 
     /// Where this device stands with the relay.
     pub(crate) fn place(&self) -> Result<Place, Error> {
         self.read(|rows| Ok(self.about(rows)?.place()))
+    }
+
+    /// Lets `f` use the relay that the link in the file leads to, one thread at a time. So a change of
+    /// the key never meets a sync that still uses the old one.
+    #[cfg(feature = "relay")]
+    pub(crate) fn with_relay<R>(
+        &self,
+        f: impl FnOnce(&mut crate::Relay) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        // Another thread may be syncing and wait for the store.
+        if self.0.store.is_mine() {
+            return Err(Error::Busy);
+        }
+        self.0.relay.enter(|open| {
+            let link = self.link()?;
+            let relay = match open.take() {
+                Some((old, relay)) if old == link => relay,
+                _ => crate::Relay::new(&link)?,
+            };
+            f(&mut open.insert((link, relay)).1)
+        })
+    }
+
+    #[cfg(feature = "relay")]
+    pub(crate) fn link(&self) -> Result<Zeroizing<String>, Error> {
+        let link = self.read(|rows| Ok(self.about(rows)?.link))?;
+        link.ok_or(Error::NotConnected)
+    }
+
+    /// The key that this person's devices share.
+    #[cfg(feature = "relay")]
+    pub(crate) fn key(&self) -> Result<Key, Error> {
+        self.read(|rows| Ok(self.about(rows)?.key))
+    }
+
+    /// Whether records still have the key that opens the file. Another device must never get that one,
+    /// or it could open a copy of this file for good.
+    #[cfg(feature = "relay")]
+    fn has_own_key(&self) -> Result<bool, Error> {
+        let name = |secrets: &Secrets| secrets.hide("key", &[]);
+        self.read(|_| Ok(self.encrypts() && name(&self.secrets(false)) == name(&self.0.own)))
+    }
+
+    /// Changes the link, and the key if there is another, while no sync is running.
+    #[cfg(feature = "relay")]
+    pub(crate) fn move_to(&self, link: &str, key: Option<&Key>) -> Result<(), Error> {
+        if self.0.store.is_mine() {
+            return Err(Error::Busy);
+        }
+        self.0.relay.enter(|open| {
+            *open = None;
+            match key {
+                Some(key) => self.set_key(key, link),
+                None if self.has_own_key()? => self.set_key(&Key::generate()?, link),
+                None => self.set_key(&self.key()?, link),
+            }
+        })
+    }
+
+    /// Saves every record under another key, all in one step with the key itself and the link. The
+    /// next sync compares everything again.
+    #[cfg(feature = "relay")]
+    pub(crate) fn set_key(&self, key: &Key, link: &str) -> Result<(), Error> {
+        self.write(|rows| {
+            let mut about = self.about(rows)?;
+            if about.key.as_bytes() != key.as_bytes() {
+                let new = Secrets::new(key);
+                let mut ids = Vec::new();
+                rows.marks(&mut |id, _| {
+                    ids.push(id);
+                    Ok(())
+                })?;
+                for id in ids.into_iter().filter(|id| *id != ABOUT) {
+                    let state = |row: Row| Ok((self.state(&id, &row.data)?, row.mark));
+                    let (state, mark) = match rows.get(&id)?.ok_or(Error::Damaged).and_then(state) {
+                        // Nobody can read it, so it stays as it is.
+                        Err(Error::Damaged) => continue,
+                        state => state?,
+                    };
+                    if state.unencrypted {
+                        continue;
+                    }
+                    let row = new.hide("record", state.id.as_bytes());
+                    let group = new.hide("collection", state.collection.as_bytes());
+                    let data = new.seal(&row, &state.to_bytes()?)?;
+                    rows.remove(&id)?;
+                    rows.put(&row, &group, Row { data, mark })?;
+                }
+                about.key = key.clone();
+            }
+            about.link = Some(Zeroizing::new(link.to_owned()));
+            about.start_over()?;
+            self.set_about(rows, &about)
+        })
     }
 
     /// Changes one record in one step. `change` returns what it did, or `None` for nothing.
@@ -304,12 +450,12 @@ impl Syncato {
         change: impl FnOnce(&mut State) -> Result<Option<ChangeKind>, Error>,
     ) -> Result<(), Error> {
         let unencrypted = self.unencrypted::<T>();
-        let row = self.row(id, unencrypted);
         self.choose(T::COLLECTION, T::UNENCRYPTED)?;
         let done = self.write(|rows| {
+            let row = self.row(id, unencrypted);
             let old = rows.get(&row)?;
             let mut state = match &old {
-                Some(old) => self.state_as(unencrypted, &row, &old.data)?,
+                Some(old) => state_as(&self.secrets(unencrypted), unencrypted, &row, &old.data)?,
                 None if new => State::new(id, T::COLLECTION),
                 None => return Err(Error::NotFound(id)),
             };
@@ -354,6 +500,27 @@ impl Syncato {
     }
 }
 
+fn state_as(
+    secrets: &Secrets,
+    unencrypted: bool,
+    row: &RowId,
+    data: &[u8],
+) -> Result<State, Error> {
+    let mut state = match State::from_bytes(&secrets.open(row, data)?) {
+        // Anyone can make one of these, so it must not stop a sync as an encrypted one does. A new
+        // format for them needs other row names.
+        Err(Error::UnknownFormat) if unencrypted => return Err(Error::Damaged),
+        state => state?,
+    };
+    state.unencrypted = unencrypted;
+    // Without a key, anyone can put any record in any row.
+    if secrets.hide("record", state.id.as_bytes()) == *row {
+        Ok(state)
+    } else {
+        Err(Error::Damaged)
+    }
+}
+
 /// Lets `run` call `work`, which can only be called once, and returns what it returned.
 fn once<R>(
     work: impl FnOnce(&mut dyn Rows) -> Result<R, Error>,
@@ -379,8 +546,13 @@ pub struct About {
     pub known: Checkpoint,
     /// This device has received everything on the relay up to this version.
     pub since: u64,
-    /// See [`Inner::unencrypted`].
+    /// See [`Current::unencrypted`].
     unencrypted: BTreeSet<String>,
+    /// Encrypts the records here and on the relay. This person's devices share it, while each has its
+    /// own to open its file. It is the same one until a device joins another or replaces it.
+    key: Key,
+    /// Leads to the relay.
+    link: Option<Zeroizing<String>>,
 }
 
 /// The part of [`About`] that syncing changes.
@@ -406,13 +578,15 @@ impl About {
         Ok(())
     }
 
-    fn new() -> Result<Self, Error> {
+    fn new(key: Key) -> Result<Self, Error> {
         Ok(Self {
             device: random()?,
             line: random()?,
             known: Checkpoint::default(),
             since: 0,
             unencrypted: BTreeSet::new(),
+            key,
+            link: None,
         })
     }
 
@@ -420,7 +594,7 @@ impl About {
     fn read(secrets: &Secrets, data: &[u8]) -> Result<Self, Error> {
         let check = secrets.hide("key", &[]);
         let sealed = data.strip_prefix(&check).ok_or(Error::WrongKey)?;
-        let plain = secrets.open(&ABOUT, sealed)?;
+        let plain = Zeroizing::new(secrets.open(&ABOUT, sealed)?);
         let mut from = Reader(&plain);
         let about = Self {
             device: from.array()?,
@@ -433,8 +607,19 @@ impl About {
             unencrypted: (0..from.len()?)
                 .map(|_| from.text())
                 .collect::<Result<_, _>>()?,
+            key: if from.bool()? {
+                Key::from_bytes(from.array()?).map_err(|_| Error::Damaged)?
+            } else {
+                Key::none()
+            },
+            link: if from.bool()? {
+                Some(Zeroizing::new(from.text()?))
+            } else {
+                None
+            },
         };
-        if from.0.is_empty() {
+        // Otherwise a file could hold readable records although its app has a key.
+        if from.0.is_empty() && about.key.is_some() == secrets.encrypt() {
             Ok(about)
         } else {
             Err(Error::Damaged)
@@ -443,11 +628,20 @@ impl About {
 
     fn write(&self, secrets: &Secrets, rows: &mut dyn Rows) -> Result<(), Error> {
         let numbers = [self.known.version, self.since].map(u64::to_be_bytes);
-        let mut plain = [&self.device[..], &self.line, &self.known.run].concat();
+        let mut plain = Zeroizing::new(Vec::with_capacity(1024));
+        plain.extend([self.device, self.line, self.known.run].as_flattened());
         plain.extend_from_slice(numbers.as_flattened());
         write_len(&mut plain, self.unencrypted.len())?;
         for name in &self.unencrypted {
             write_bytes(&mut plain, name.as_bytes())?;
+        }
+        plain.push(self.key.is_some().into());
+        if self.key.is_some() {
+            plain.extend(self.key.as_bytes());
+        }
+        plain.push(self.link.is_some().into());
+        if let Some(link) = &self.link {
+            write_bytes(&mut plain, link.as_bytes())?;
         }
         let sealed = secrets.seal(&ABOUT, &plain)?;
         let row = Row {
@@ -489,12 +683,17 @@ impl<T: Record> Collection<T> {
     /// Reads a record. `None` if it does not exist, is in the trash or was deleted.
     pub fn get(&self, id: Id) -> Result<Option<Item<T>>, Error> {
         let unencrypted = self.db.unencrypted::<T>();
-        let row = self.db.row(id, unencrypted);
         self.db.choose(T::COLLECTION, T::UNENCRYPTED)?;
-        let Some(found) = self.db.read(|rows| rows.get(&row))? else {
+        let state = self.db.read(|rows| {
+            let row = self.db.row(id, unencrypted);
+            let found = rows.get(&row)?;
+            let secrets = self.db.secrets(unencrypted);
+            let read = |found: Row| state_as(&secrets, unencrypted, &row, &found.data);
+            found.map(read).transpose()
+        })?;
+        let Some(state) = state else {
             return Ok(None);
         };
-        let state = self.db.state_as(unencrypted, &row, &found.data)?;
         if state.deleted || state.trashed() || state.collection != T::COLLECTION {
             return Ok(None);
         }
@@ -573,21 +772,22 @@ impl<T: Record> Collection<T> {
     /// not be read.
     pub(crate) fn load(&self, trashed: bool) -> Result<(Vec<Item<T>>, Vec<Error>), Error> {
         let unencrypted = self.db.unencrypted::<T>();
-        let group = self.db.group_named(T::COLLECTION, unencrypted);
         let (mut found, mut errors) = (Vec::new(), Vec::new());
         match self.db.choose(T::COLLECTION, T::UNENCRYPTED) {
             // Those saved with this choice can still be read, for example to copy them.
             Err(Error::EncryptionChanged) => errors.push(Error::EncryptionChanged),
             result => result?,
         }
-        self.db.read(|rows| {
+        let secrets = self.db.read(|rows| {
+            let group = self.db.group_named(T::COLLECTION, unencrypted);
             rows.data(&group, &mut |row, sealed| {
                 found.push((row, sealed.to_vec()));
                 Ok(())
-            })
+            })?;
+            Ok(self.db.secrets(unencrypted))
         })?;
         let read = |row: &RowId, sealed: &[u8]| {
-            let state = self.db.state_as(unencrypted, row, sealed)?;
+            let state = state_as(&secrets, unencrypted, row, sealed)?;
             if state.collection != T::COLLECTION {
                 return Err(Error::Damaged);
             }

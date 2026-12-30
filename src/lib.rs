@@ -29,6 +29,8 @@
 #[cfg(feature = "relay")]
 mod channel;
 mod db;
+#[cfg(feature = "relay")]
+mod devices;
 mod error;
 mod id;
 mod key;
@@ -51,6 +53,8 @@ mod value;
 mod wire;
 
 pub use db::{Change, ChangeKind, Collection, Item, Syncato};
+#[cfg(feature = "relay")]
+pub use devices::{Device, Invite, JoinRequest, Joining, RecoveryCode};
 pub use error::Error;
 pub use id::Id;
 pub use key::Key;
@@ -59,7 +63,7 @@ pub use record::{MAX_RECORD_BYTES, Record, Stored};
 #[cfg(feature = "relay")]
 pub use relay::{Link, Relay};
 #[cfg(feature = "relay")]
-pub use server::{RelayDevice, RelayServer};
+pub use server::{RelayDevice, RelayServer, Rights};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 pub use store::{Each, MemoryStore, Row, RowId, Rows, Store, Work};

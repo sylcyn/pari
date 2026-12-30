@@ -39,6 +39,10 @@ name = "todo"
 required-features = ["sqlite"]
 
 [[test]]
+name = "devices"
+required-features = ["relay"]
+
+[[test]]
 name = "file"
 required-features = ["sqlite"]
 

@@ -2,12 +2,16 @@
 //!
 //! The handshake and the encryption are the Noise protocol, pattern XK, from the `snow` crate. This
 //! file only cuts messages into frames and limits how long and how much the other side may send.
+//!
+//! [`Pairing`] uses pattern NK for the two messages with which a new device joins.
 
 use std::io::{Error as IoError, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::{Builder, HandshakeState, TransportState};
 use zeroize::Zeroizing;
 
@@ -41,6 +45,20 @@ pub fn new_keys() -> Result<(SecretKey, PublicKey), Error> {
     Ok((Zeroizing::new(key(&secret)?), key(&pair.public)?))
 }
 
+/// The public half of `secret`.
+pub fn public_key(secret: &SecretKey) -> Result<PublicKey, Error> {
+    let pair = DefaultResolver.resolve_dh(&DHChoice::Curve25519);
+    let mut pair = pair.ok_or_else(broken)?;
+    pair.set(&secret[..]);
+    key(pair.pubkey())
+}
+
+/// Asks the relay at the other end for its public key. Nothing shows yet that the answer is true.
+pub fn ask_key(stream: &TcpStream) -> Result<PublicKey, Error> {
+    write_frame(stream, &[])?;
+    key(&read_frame(stream, HANDSHAKE_FRAME, HANDSHAKE_PATIENCE)?)
+}
+
 fn key(bytes: &[u8]) -> Result<[u8; 32], Error> {
     bytes.try_into().map_err(Error::relay)
 }
@@ -48,6 +66,73 @@ fn key(bytes: &[u8]) -> Result<[u8; 32], Error> {
 fn builder<'a>() -> Result<Builder<'a>, Error> {
     let protocol = PROTOCOL.parse().map_err(Error::relay)?;
     Builder::new(protocol).prologue(NAME).map_err(Error::relay)
+}
+
+const PAIRING: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
+const PAIRING_NAME: &[u8] = b"syncato pairing 1";
+
+/// One request and one answer between a new device and the one that made the code.
+///
+/// The code holds a secret and the public key of the device that made it. Without the secret, nobody
+/// can ask. With it, but without the private key, nobody can read the request. And only who asked can
+/// read the answer.
+pub struct Pairing(HandshakeState);
+
+impl Pairing {
+    /// The new device's side. Returns the request with `message` inside.
+    pub fn ask(
+        secret: &[u8; 32],
+        host: &PublicKey,
+        message: &[u8],
+    ) -> Result<(Self, Vec<u8>), Error> {
+        let builder = Self::builder(secret)?.remote_public_key(host);
+        let noise = builder.and_then(Builder::build_initiator);
+        let mut pairing = Self(noise.map_err(Error::relay)?);
+        let request = pairing.write(message)?;
+        Ok((pairing, request))
+    }
+
+    /// The other side. Returns the message inside `request`.
+    pub fn receive(
+        secret: &[u8; 32],
+        own: &SecretKey,
+        request: &[u8],
+    ) -> Result<(Self, Vec<u8>), Error> {
+        let builder = Self::builder(secret)?.local_private_key(&own[..]);
+        let noise = builder.and_then(Builder::build_responder);
+        let mut pairing = Self(noise.map_err(Error::relay)?);
+        let message = pairing.read(request)?.to_vec();
+        Ok((pairing, message))
+    }
+
+    fn builder(secret: &[u8; 32]) -> Result<Builder<'_>, Error> {
+        let builder = Builder::new(PAIRING.parse().map_err(Error::relay)?);
+        let builder = builder.prologue(PAIRING_NAME);
+        builder
+            .and_then(|builder| builder.psk(0, secret))
+            .map_err(Error::relay)
+    }
+
+    pub fn write(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = vec![0; message.len() + 64];
+        let len = self
+            .0
+            .write_message(message, &mut out)
+            .map_err(Error::relay)?;
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// After an error it can be called again.
+    pub fn read(&mut self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let mut out = Zeroizing::new(vec![0; sealed.len()]);
+        let len = self
+            .0
+            .read_message(sealed, &mut out)
+            .map_err(Error::relay)?;
+        out.truncate(len);
+        Ok(out)
+    }
 }
 
 impl Channel {
@@ -61,22 +146,31 @@ impl Channel {
             .local_private_key(&own[..])
             .and_then(|builder| builder.remote_public_key(relay)?.build_initiator())
             .map_err(Error::relay)?;
-        Self::shake_hands(stream, noise)
+        Self::shake_hands(stream, noise, None)
     }
 
     /// The relay's side. Returns who called. Nobody has checked yet whether they are welcome.
-    pub fn accept(stream: Arc<TcpStream>, own: &SecretKey) -> Result<(Self, PublicKey), Error> {
+    pub fn accept(
+        stream: Arc<TcpStream>,
+        own: &SecretKey,
+        public: &PublicKey,
+    ) -> Result<(Self, PublicKey), Error> {
         let noise = builder()?
             .local_private_key(&own[..])
             .and_then(Builder::build_responder)
             .map_err(Error::relay)?;
-        let channel = Self::shake_hands(stream, noise)?;
+        let channel = Self::shake_hands(stream, noise, Some(public))?;
         let caller = channel.noise.get_remote_static().unwrap_or_default();
         let caller = key(caller)?;
         Ok((channel, caller))
     }
 
-    fn shake_hands(stream: Arc<TcpStream>, mut noise: HandshakeState) -> Result<Self, Error> {
+    /// `public` is for a caller that has only a recovery code, see [`ask_key`].
+    fn shake_hands(
+        stream: Arc<TcpStream>,
+        mut noise: HandshakeState,
+        mut public: Option<&PublicKey>,
+    ) -> Result<Self, Error> {
         stream.set_nodelay(true).map_err(Error::relay)?;
         stream
             .set_write_timeout(Some(PATIENCE))
@@ -90,6 +184,12 @@ impl Channel {
                 write_frame(&stream, &buffer[..len])?;
             } else {
                 let frame = read_frame(&stream, HANDSHAKE_FRAME, HANDSHAKE_PATIENCE)?;
+                if frame.is_empty()
+                    && let Some(public) = public.take()
+                {
+                    write_frame(&stream, public)?;
+                    continue;
+                }
                 noise
                     .read_message(&frame, &mut buffer)
                     .map_err(Error::relay)?;
@@ -205,7 +305,7 @@ mod tests {
         std::thread::scope(|scope| {
             let accepted = scope.spawn(|| {
                 let (stream, _) = listener.accept().map_err(Error::relay)?;
-                Channel::accept(stream.into(), &relay)
+                Channel::accept(stream.into(), &relay, &public)
             });
             let stream = TcpStream::connect(address).map_err(Error::relay)?;
             let connected = Channel::connect(stream.into(), &device, &public)?;

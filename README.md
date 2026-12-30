@@ -10,7 +10,7 @@
 Syncato keeps an application's records in an encrypted file that works offline, and merges the changes
 that one person makes on several devices. It needs no accounts.
 
-> **Status:** storage, queries, change hooks, merging and the relay that devices sync through work
+> **Status:** storage, queries, merging, the relay, and adding, removing and recovering devices work
 > today. The file format can still change.
 
 ## Install
@@ -73,7 +73,8 @@ save_in_keychain(key.as_bytes());
 let db = Syncato::open("todo.db", Key::from_bytes(load_from_keychain())?)?;
 ```
 
-Without the key the records cannot be read. There is no recovery.
+Without the key the file cannot be read. What was synced can come back from another device or with a
+[recovery code](#when-all-devices-are-lost).
 
 ### Edit a record that stays open
 
@@ -112,25 +113,101 @@ tasks.delete_forever(id)?; // Cannot be undone.
 
 ### Sync devices
 
-Devices that use the same key sync through a relay: a small program that you run yourself. It keeps the
-newest encrypted copy of each record and can read none of them.
+Devices sync through a relay: a small program that you run yourself. It keeps the newest encrypted copy
+of each record and can read none of them. [Run a relay](#run-a-relay) shows how to start one and get a
+link for the first device:
 
 ```rust
-let mut relay = Relay::new(&link)?; // Text that you make on the relay, once for each device.
-db.sync_with(&mut relay)?;
+db.connect(&link)?; // Once. The file remembers it.
+db.sync()?;
 ```
 
-Call `sync_with` when the app opens, after an edit and every few minutes, on another thread than the one
-that draws the app. [Run a relay](#run-a-relay) shows how to get the link. For tests, `MemoryRelay` is a
-relay inside your program.
+Call `sync` when the app opens, after an edit and every few minutes, on another thread than the one that
+draws the app.
 
-- When `sync_with` returns without an error, the relay has every change made before the call. The
+- When `sync` returns without an error, the relay has every change made before the call. The
   exceptions are records that its report counts as `damaged` or `refused`. After an error nothing is
   lost, so call it again later.
 - Edits to different fields of a record are both kept. If two devices edit the same field, the later
   edit wins by their clocks. A device whose clock is more than 10 minutes off gets `Error::WrongClock`
   instead of a sync. Edits that it made meanwhile keep the wrong time.
 - Moving a record to the trash does not undo edits to it. Deleting one forever does, on every device.
+
+### Add a device
+
+A device that you already use lets the next one in. It shows a code, and the new device reads it, for
+example with its camera:
+
+```rust
+let mut invite = db.invite()?;
+show_qr_code(invite.code());
+if let Some(mut request) = invite.wait(Duration::from_secs(60))? {
+    // "Let Pixel 9 in? It must show 482913."
+    if user_agrees(request.name(), request.number()) {
+        request.approve()?;
+    } else {
+        request.deny()?;
+    }
+}
+```
+
+On the new device:
+
+```rust
+let mut joining = db.join(&scanned, "Pixel 9")?;
+show(joining.number());
+if joining.wait(Duration::from_secs(60))? {
+    db.sync()?;
+}
+```
+
+- The code works once and for 10 minutes. It does not contain the key, so a photo of it is not enough:
+  whoever uses it shows another number.
+- Every device creates a key of its own for `Syncato::open`. The key that they share stays inside the
+  encrypted files, and your app never handles it.
+- Records that the new device already had stay, and are shared.
+- Every device can add and remove others. `db.devices()` lists them, and `db.remove_device("Pixel 9")`
+  shuts one out that you sold or wiped. Devices that it added stay.
+
+### When a device is lost
+
+Do this at once on a device that you still have:
+
+```rust
+db.replace_key()?;
+```
+
+It shuts out every other device and puts the records under a new key. Then add the devices that you still
+have again, as above. They keep what they had not synced yet. The lost device keeps the records that it
+already had, but gets no new ones. If the call fails, repeat it.
+
+Before the call, use `db.collection` for every kind of [unencrypted](#leave-out-the-encryption) record. The
+relay's old copies are deleted, so what this device cannot read must come back from another one. The report
+counts such records as `damaged`.
+
+### When all devices are lost
+
+A recovery code opens the copy on the relay. Let the user write it down, then set it:
+
+```rust
+let code = RecoveryCode::generate()?;
+show(&code.text()); // Seven groups of four letters and digits
+db.set_recovery_code(&code)?;
+```
+
+On a new device:
+
+```rust
+db.recover("home.example.net:7700", &typed.parse()?, "New phone")?;
+db.sync()?;
+```
+
+`replace_key` cancels the code, because a lost device could have set one of its own. Set one again
+afterwards. It can be the one that was written down, if the user types it in. Removing the device that set
+the code cancels it too. `db.has_recovery_code()` tells whether there is one. Two apps on one relay need
+different codes.
+
+Without a device and without a code, the records on the relay cannot be read. There is no other way in.
 
 ### Run a relay
 
@@ -141,26 +218,25 @@ cargo install --git https://github.com/sylcyn/syncato --features relay
 syncato-relay serve relay.db
 ```
 
-Then make a link for each device, on the same computer. `--address` is where devices reach the relay:
+Then make a link for your first device, on the same computer. `--address` is where devices reach the relay:
 
 ```sh
 syncato-relay add relay.db todo phone --address home.example.net:7700 --link phone.link
 ```
 
 `todo` is a space. Devices in the same space sync with each other, so use another one for each app. Move
-the text in `phone.link` to the app on that device, keep it where the app keeps its key, and delete the
-file. The link lets a device reach the relay and the key lets it read the records, so it needs both.
+the text in `phone.link` to the app on that device, call `db.connect` with it once, and delete the file.
+That device can then [add the others](#add-a-device).
 
-If you lose a device, shut it out:
+Whoever controls the relay's computer has the last word. This shuts a device out:
 
 ```sh
 syncato-relay remove relay.db todo phone
 ```
 
-It keeps the records and the key that it already had. The other devices go on as before.
-
 - The connection is encrypted, and both sides prove who they are. You need no domain name and no
   certificate.
+- Strangers who find the relay can learn that it is one and its public key, and nothing else.
 - To reach a relay at home from elsewhere, open its port, which is 7700, on your router, or use a private
   network such as WireGuard.
 - Whoever has a copy of the relay's file cannot read encrypted records or call your relay, but can pose
@@ -180,12 +256,15 @@ To restore a backup:
    `-wal` file would damage the backup.
 2. Copy the backup to `relay.db` and start the relay. Your devices notice what it lacks and send it.
 3. Run `syncato-relay list relay.db`. A device that you removed after the backup is back, so remove it
-   again. One that you added since needs a new link.
+   again. One that you added since has to be added again.
+4. If you replaced the key after the backup, replace it again on the device that did so.
 
 If the relay runs in a virtual machine that you set back to a snapshot, restart the relay in it.
 
 To run a relay inside a program of your own, use `RelayServer`. To sync over another kind of connection,
-implement `Transport`. Its documentation lists what the relay behind it has to do.
+implement `Transport` and call `db.sync_with`. Its documentation lists what the relay behind it has to do.
+Your app then brings the devices together itself: they must all use the same key in `Syncato::open`. For
+tests, `MemoryRelay` is a relay inside your program.
 
 ### Leave out the encryption
 
@@ -205,8 +284,9 @@ let db = Syncato::open("todo.db", Key::none())?;
 ```
 
 Anyone who can reach the file or the relay can read unencrypted records **and change them unnoticed**,
-so protect both. A program without the key can sync with the same relay by using `Key::none()`. It gets
-only the unencrypted records, and cannot replace an encrypted one.
+so protect both. A program without the key can sync with the same relay by using `Key::none()` and a link
+made with `syncato-relay add` and `--sync-only`. It gets only the unencrypted records, cannot replace an
+encrypted one, and cannot add or remove devices.
 
 Before the first sync, call `db.collection::<Photo>()`. Unencrypted records of a kind that your app has
 never asked for are refused and count as `damaged`. They arrive with the next sync after you ask.
@@ -242,6 +322,9 @@ Close the database in every program, then copy the file. If there is a file with
 `-wal` at the end, a program is still using the database or has crashed. That file holds the newest
 changes, so open and close the database before you copy.
 
+A copy from before `replace_key` can no longer sync. Its records are still there, and once the device is
+[added again](#add-a-device) they are shared.
+
 ### Deal with damage
 
 `to_vec` fails if any record in the collection cannot be read. To show the others, use
@@ -259,7 +342,8 @@ Set `default-features = false` to build without SQLite and C code. This leaves o
 
 `cargo test --features relay` includes a simulation of three devices with wrong clocks, lost
 connections, failing disks and a relay restored from an old backup. It runs with the storage of the real
-relay too. After every run all devices must have the same records, with no edit lost.
+relay too. After every run all devices must have the same records, with no edit lost. Other tests cut the
+connection at many points while a device joins, replaces the key or is recovered.
 
 [Kani](https://github.com/model-checking/kani) proves that two edits of a field always have one winner,
 whatever order they arrive in. The proofs are in [`src/proofs.rs`](src/proofs.rs), which names what they

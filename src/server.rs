@@ -5,7 +5,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
@@ -19,22 +19,25 @@ use crate::sqlite::{Kind, new_file, open};
 use crate::sync::{
     Answer, BATCH_BYTES, BATCH_RECORDS, Checkpoint, Download, Page, Receipt, Upload,
 };
-use crate::wire::{Request, write_reply, write_welcome};
+use crate::wire::{List, Order, Request, write_reply, write_welcome};
 
 /// `records` has row IDs because SQLite would otherwise use a whole page for each record above 1,000
 /// bytes. `last` is the newest version, and `runs` holds every start with the first version that it could
-/// give out.
+/// give out. `replaces` is the key that a device had until now, see [`settle`]. `setter` is the device that
+/// set the recovery code.
 const FILE: Kind = Kind {
     // "SynR" in ASCII.
     application_id: 0x5379_6e52,
-    format: 1,
+    format: 2,
     schema: "
 CREATE TABLE relay (secret BLOB NOT NULL, public BLOB NOT NULL, last INTEGER NOT NULL);
 CREATE TABLE runs (first INTEGER NOT NULL PRIMARY KEY, run BLOB NOT NULL);
 CREATE TABLE spaces (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL UNIQUE,
     bytes INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE devices (key BLOB NOT NULL PRIMARY KEY, space INTEGER NOT NULL REFERENCES spaces (id),
-    name TEXT NOT NULL, UNIQUE (space, name)) WITHOUT ROWID;
+    name TEXT NOT NULL, manages INTEGER NOT NULL, replaces BLOB, UNIQUE (space, name)) WITHOUT ROWID;
+CREATE TABLE recovery (space INTEGER NOT NULL PRIMARY KEY REFERENCES spaces (id),
+    key BLOB NOT NULL UNIQUE, sealed BLOB NOT NULL, setter BLOB NOT NULL);
 CREATE TABLE records (space INTEGER NOT NULL REFERENCES spaces (id), row BLOB NOT NULL,
     version INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (space, row));
 CREATE UNIQUE INDEX record_versions ON records (space, version);",
@@ -48,13 +51,45 @@ const IDLE: Duration = Duration::from_secs(60);
 /// too many, the oldest stranger has to go, so silent ones cannot keep devices out.
 const MAX_STRANGERS: usize = 64;
 const MAX_CONNECTIONS: usize = 8;
+const MAX_DEVICES: usize = 100;
+const MAX_NAME: usize = 100;
+/// How long a new device may take, and how many a space may wait for. After that, the oldest goes.
+const INVITE_TIME: Duration = Duration::from_mins(10);
+const MAX_INVITES: usize = 8;
+/// What devices tell each other through the relay when one joins or is recovered.
+const MAX_NOTE: usize = 1024;
 
 /// A relay that keeps its records in one file and serves devices over the network. The program
 /// `syncato-relay` is made of it.
 ///
 /// Every device belongs to a space and sees only the records in it. Clones are the same relay.
 #[derive(Clone)]
-pub struct RelayServer(Arc<Mutex<Connection>>);
+pub struct RelayServer(Arc<Shared>);
+
+struct Shared {
+    /// Lock it before `invites`.
+    conn: Mutex<Connection>,
+    /// Oldest first. A restart forgets them.
+    invites: Mutex<Vec<Invite>>,
+}
+
+/// Lets a new device ask to join.
+struct Invite {
+    guest: PublicKey,
+    space: i64,
+    until: Instant,
+    request: Vec<u8>,
+    answer: Vec<u8>,
+}
+
+/// What a device may do besides syncing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rights {
+    /// Add and remove devices of its space, replace the key and set the recovery code.
+    Manage,
+    /// Nothing. For a program that you trust less, such as a server that has no key.
+    SyncOnly,
+}
 
 /// A device that may use a relay.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +99,8 @@ pub struct RelayDevice {
     pub space: String,
     /// What it was called when it was added.
     pub name: String,
+    /// What it may do.
+    pub rights: Rights,
 }
 
 impl RelayServer {
@@ -73,7 +110,10 @@ impl RelayServer {
     }
 
     fn new(conn: Connection) -> Result<Self, Error> {
-        let server = Self(Arc::new(Mutex::new(conn)));
+        let server = Self(Arc::new(Shared {
+            conn: Mutex::new(conn),
+            invites: Mutex::default(),
+        }));
         server.write(|tx| {
             if tx.query_row("SELECT count(*) FROM relay", [], |row| row.get(0)) == Ok(0) {
                 let (secret, public) = new_keys()?;
@@ -87,8 +127,15 @@ impl RelayServer {
         Ok(server)
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Result<Self, Error> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(FILE.schema)?;
+        Self::new(conn)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
-        lock(&self.0)
+        lock(&self.0.conn)
     }
 
     fn write<R>(
@@ -104,11 +151,18 @@ impl RelayServer {
 
     /// Lets a new device in and returns the [`Link`] for it, which the relay does not keep.
     ///
-    /// The first device of a space creates it. `address` is where devices reach the relay, such as
+    /// The first device of a space creates it, and can add others with
+    /// [`Syncato::invite`](crate::Syncato::invite). `address` is where devices reach the relay, such as
     /// `home.example.net:7700`. It works while the relay is serving, also from another program.
-    pub fn add_device(&self, space: &str, name: &str, address: &str) -> Result<Link, Error> {
-        if [space, name].iter().any(|name| name.trim().is_empty()) {
-            return Err(Error::relay("a space and a device need a name"));
+    pub fn add_device(
+        &self,
+        space: &str,
+        name: &str,
+        address: &str,
+        rights: Rights,
+    ) -> Result<Link, Error> {
+        for name in [space, name] {
+            check_name(name)?;
         }
         let (secret, public) = new_keys()?;
         self.write(|tx| {
@@ -116,16 +170,9 @@ impl RelayServer {
             let link = Link::new(&relay, &secret, address)
                 .map_err(|_| Error::relay("the address must look like home.example.net:7700"))?;
             tx.execute("INSERT OR IGNORE INTO spaces (name) VALUES (?1)", [space])?;
-            let added = tx.execute(
-                "INSERT INTO devices (key, space, name) SELECT ?1, id, ?3 FROM spaces
-                 WHERE name = ?2 ON CONFLICT DO NOTHING",
-                params![public, space, name],
-            )?;
-            if added == 0 {
-                return Err(Error::relay(
-                    "the space already has a device with that name",
-                ));
-            }
+            let sql = "SELECT id FROM spaces WHERE name = ?1";
+            let space = tx.query_row(sql, [space], |row| row.get(0))?;
+            admit(tx, space, &public, name, rights)?;
             Ok(link)
         })
     }
@@ -133,16 +180,13 @@ impl RelayServer {
     /// Shuts a device out at once, also if it is connected. Returns false if there is none with that
     /// name.
     ///
-    /// The device keeps what it has, including its [`Key`](crate::Key). The records stay on the
-    /// relay, even if this was the last device of its space.
+    /// If it has set the recovery code, that ends too. Devices that it let in stay. It keeps what it has,
+    /// including the key. The records stay on the relay, even if this was the last device of its space.
     pub fn remove_device(&self, space: &str, name: &str) -> Result<bool, Error> {
         self.write(|tx| {
-            let removed = tx.execute(
-                "DELETE FROM devices WHERE name = ?2
-                 AND space = (SELECT id FROM spaces WHERE name = ?1)",
-                [space, name],
-            )?;
-            Ok(removed > 0)
+            let sql = "SELECT id FROM spaces WHERE name = ?1";
+            let space = tx.query_row(sql, [space], |row| row.get(0)).optional()?;
+            space.map_or(Ok(false), |space| remove(tx, space, name))
         })
     }
 
@@ -165,13 +209,18 @@ impl RelayServer {
     pub fn devices(&self) -> Result<Vec<RelayDevice>, Error> {
         let conn = self.lock();
         let mut devices = conn.prepare(
-            "SELECT spaces.name, devices.name FROM devices JOIN spaces ON spaces.id = space
-             ORDER BY spaces.name, devices.name",
+            "SELECT spaces.name, devices.name, manages FROM devices JOIN spaces ON spaces.id = space
+             WHERE devices.name <> '' ORDER BY spaces.name, devices.name",
         )?;
         let devices = devices.query_map([], |row| {
             Ok(RelayDevice {
                 space: row.get(0)?,
                 name: row.get(1)?,
+                rights: if row.get(2)? {
+                    Rights::Manage
+                } else {
+                    Rights::SyncOnly
+                },
             })
         })?;
         Ok(devices.collect::<Result<_, _>>()?)
@@ -187,12 +236,13 @@ impl RelayServer {
         on_error: impl Fn(&Error) + Send + Sync + 'static,
     ) -> Result<Infallible, Error> {
         self.start()?;
-        let secret = {
+        let keys = {
             let conn = self.lock();
-            conn.query_row("SELECT secret FROM relay", [], |row| row.get(0))
-                .map(Zeroizing::new)?
+            conn.query_row("SELECT secret, public FROM relay", [], |row| {
+                Ok((Zeroizing::new(row.get(0)?), row.get(1)?))
+            })?
         };
-        let shared = Arc::new((self.clone(), secret, Seats::default(), on_error));
+        let shared = Arc::new((self.clone(), keys, Seats::default(), on_error));
         loop {
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
@@ -206,10 +256,10 @@ impl RelayServer {
             };
             let (own, stream) = (shared.clone(), Arc::new(stream));
             let talk = move || {
-                let (server, secret, seats, on_error) = &*own;
+                let (server, keys, seats, on_error) = &*own;
                 seats.welcome(&stream);
                 // An error here ends the connection. The device tries again.
-                drop(server.talk(&stream, secret, seats, on_error));
+                drop(server.talk(&stream, keys, seats, on_error));
                 seats.forget(&stream);
             };
             if let Err(e) = thread::Builder::new().spawn(talk) {
@@ -234,25 +284,25 @@ impl RelayServer {
     fn talk(
         &self,
         stream: &Arc<TcpStream>,
-        secret: &SecretKey,
+        (secret, public): &(SecretKey, PublicKey),
         seats: &Seats,
         on_error: &impl Fn(&Error),
     ) -> Result<(), Error> {
-        let (mut channel, device) = Channel::accept(stream.clone(), secret)?;
-        if let Err(e) = space_of(&self.lock(), &device) {
-            if !matches!(e, Error::NotAllowed) {
-                on_error(&e);
-                return Err(e);
-            }
+        let (mut channel, device) = Channel::accept(stream.clone(), secret, public)?;
+        if !self.knows(&device).inspect_err(on_error)? {
             return channel.send(&write_welcome(None));
         }
+        self.write(|tx| settle(tx, &device)).inspect_err(on_error)?;
         let Some(_seat) = seats.take(device) else {
             return Ok(());
         };
         seats.forget(stream);
         channel.send(&write_welcome(Some(now_ms())))?;
         let report = |error: &Error| {
-            if !matches!(error, Error::NotAllowed) {
+            if !matches!(
+                error,
+                Error::NotAllowed | Error::NameTaken | Error::Expired | Error::InvalidCode
+            ) {
                 on_error(error);
             }
         };
@@ -268,12 +318,151 @@ impl RelayServer {
                     let removed = matches!(receipt, Err(Error::NotAllowed));
                     (write_reply(&receipt), removed)
                 }
+                Request::Order(order) => {
+                    let list = self.obey(&device, order).inspect_err(report);
+                    let removed = matches!(list, Err(Error::NotAllowed));
+                    (write_reply(&list.map(|list| Some(List(list)))), removed)
+                }
             };
             channel.send(&reply?)?;
             if removed {
                 return Ok(());
             }
         }
+    }
+
+    /// Whether the caller may say anything at all. Every request checks for itself what it needs.
+    fn knows(&self, caller: &PublicKey) -> Result<bool, Error> {
+        let conn = self.lock();
+        let sql = "SELECT EXISTS (SELECT 1 FROM devices WHERE key = ?1)
+             OR EXISTS (SELECT 1 FROM recovery WHERE key = ?1)";
+        let known = conn.query_row(sql, [caller], |row| row.get(0))?;
+        Ok(known
+            || self
+                .invite(|invite| invite.guest == *caller, |_| ())
+                .is_ok())
+    }
+
+    /// Finds an invite that has not expired.
+    fn invite<R>(
+        &self,
+        which: impl Fn(&Invite) -> bool,
+        f: impl FnOnce(&mut Invite) -> R,
+    ) -> Result<R, Error> {
+        let mut invites = lock(&self.0.invites);
+        invites.retain(|invite| invite.until > Instant::now());
+        let invite = invites.iter_mut().find(|invite| which(invite));
+        invite.map(f).ok_or(Error::Expired)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn obey(&self, caller: &PublicKey, order: Order) -> Result<Vec<Vec<u8>>, Error> {
+        let some = |bytes: &mut Vec<u8>| (!bytes.is_empty()).then(|| bytes.clone());
+        let list = |item: Option<Vec<u8>>| item.into_iter().collect();
+        match order {
+            Order::Ask(request) => {
+                let taken = self.invite(
+                    |invite| invite.guest == *caller,
+                    |invite| {
+                        if invite.request.is_empty() && request.len() <= MAX_NOTE {
+                            invite.request.clone_from(&request);
+                        }
+                        // The same one again means that the answer got lost.
+                        invite.request == request
+                    },
+                )?;
+                return taken.then(Vec::new).ok_or(Error::Expired);
+            }
+            Order::Answer => {
+                let mine = |invite: &Invite| invite.guest == *caller;
+                return self.invite(mine, |i| some(&mut i.answer)).map(list);
+            }
+            _ => {}
+        }
+        self.write(|tx| {
+            if matches!(order, Order::Sealed | Order::Recover(..)) {
+                return recover(tx, caller, &order);
+            }
+            let space = manager(tx, caller)?;
+            let from =
+                |guest| move |invite: &Invite| invite.guest == guest && invite.space == space;
+            match order {
+                Order::Devices => {
+                    let sql = "SELECT name FROM devices WHERE space = ?1 AND name <> ''
+                         ORDER BY key <> ?2, name";
+                    let mut names = tx.prepare(sql)?;
+                    let names = names.query_map(params![space, caller], |row| {
+                        row.get::<_, String>(0).map(String::into_bytes)
+                    })?;
+                    return Ok(names.collect::<Result<_, _>>()?);
+                }
+                Order::Remove(name) => {
+                    let removed = remove(tx, space, &name)?;
+                    return Ok(list(removed.then(Vec::new)));
+                }
+                Order::Replace(key) => {
+                    replace(tx, space, caller, &key)?;
+                    lock(&self.0.invites).retain(|invite| invite.space != space);
+                }
+                Order::Invite(guest) => {
+                    let mut invites = lock(&self.0.invites);
+                    invites.retain(|invite| invite.until > Instant::now());
+                    let mut places = 0..invites.len();
+                    let oldest = places.find(|at| invites[*at].space == space);
+                    let count = invites.iter().filter(|invite| invite.space == space);
+                    if let (Some(oldest), MAX_INVITES..) = (oldest, count.count()) {
+                        invites.remove(oldest);
+                    }
+                    invites.push(Invite {
+                        guest,
+                        space,
+                        until: Instant::now() + INVITE_TIME,
+                        request: Vec::new(),
+                        answer: Vec::new(),
+                    });
+                }
+                Order::Request(guest) => {
+                    return self.invite(from(guest), |i| some(&mut i.request)).map(list);
+                }
+                Order::Admit {
+                    guest,
+                    device,
+                    name,
+                    answer,
+                } => {
+                    self.invite(from(guest), |_| ())?;
+                    if answer.len() > MAX_NOTE {
+                        return Err(Error::TooLarge);
+                    }
+                    admit(tx, space, &device, &name, Rights::Manage)?;
+                    self.invite(from(guest), |invite| invite.answer = answer)?;
+                }
+                Order::Deny(guest) => {
+                    lock(&self.0.invites).retain(|invite| !from(guest)(invite));
+                }
+                Order::HasRecovery => {
+                    let sql = "SELECT EXISTS (SELECT 1 FROM recovery WHERE space = ?1)";
+                    let has: bool = tx.query_row(sql, [space], |row| row.get(0))?;
+                    return Ok(list(has.then(Vec::new)));
+                }
+                Order::SetRecovery(key, sealed) => {
+                    if sealed.len() > MAX_NOTE {
+                        return Err(Error::TooLarge);
+                    }
+                    tx.execute("DELETE FROM recovery WHERE space = ?1", [space])?;
+                    let added = tx.execute(
+                        "INSERT INTO recovery (space, key, sealed, setter) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT DO NOTHING",
+                        params![space, key, sealed, caller],
+                    )?;
+                    if added == 0 {
+                        return Err(Error::InvalidCode);
+                    }
+                }
+                Order::Ask(_) | Order::Answer | Order::Sealed | Order::Recover(..) => {}
+            }
+            Ok(Vec::new())
+        })
     }
 
     pub(crate) fn pull(
@@ -341,6 +530,132 @@ fn space_of(conn: &Connection, device: &PublicKey) -> Result<i64, Error> {
     let sql = "SELECT space FROM devices WHERE key = ?1";
     let space = conn.query_row(sql, [device], |row| row.get(0)).optional()?;
     space.ok_or(Error::NotAllowed)
+}
+
+/// The space whose devices the caller may manage.
+fn manager(conn: &Connection, caller: &PublicKey) -> Result<i64, Error> {
+    let sql = "SELECT space FROM devices WHERE key = ?1 AND manages";
+    let space = conn.query_row(sql, [caller], |row| row.get(0)).optional()?;
+    space.ok_or(Error::NotAllowed)
+}
+
+/// Another device shows the name when it asks whether to let this one in.
+pub fn check_name(name: &str) -> Result<(), Error> {
+    // These join letters and pictures, so names may need them. Alone they are invisible.
+    let joiner = |c| matches!(c, '\u{200c}' | '\u{200d}');
+    let visible = name.contains(|c: char| !c.is_whitespace() && !joiner(c));
+    // Others that nobody sees could turn the text around.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let fine = visible && name.len() <= MAX_NAME && !name.contains(hidden);
+    fine.then_some(())
+        .ok_or_else(|| Error::InvalidName(name.to_owned()))
+}
+
+/// Lets a device in. Doing it again changes nothing.
+fn admit(
+    tx: &Transaction<'_>,
+    space: i64,
+    key: &PublicKey,
+    name: &str,
+    rights: Rights,
+) -> Result<(), Error> {
+    check_name(name)?;
+    let sql = "SELECT count(*) FROM devices WHERE space = ?1 AND key <> ?2";
+    let others = tx.query_row(sql, params![space, key], |row| row.get::<_, usize>(0))?;
+    if others >= MAX_DEVICES {
+        return Err(Error::relay("the space has too many devices"));
+    }
+    tx.execute(
+        "INSERT INTO devices (key, space, name, manages) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT DO NOTHING",
+        params![key, space, name, rights == Rights::Manage],
+    )?;
+    let sql = "SELECT EXISTS (SELECT 1 FROM devices WHERE key = ?1 AND space = ?2 AND name = ?3)";
+    let there: bool = tx.query_row(sql, params![key, space, name], |row| row.get(0))?;
+    there.then_some(()).ok_or(Error::NameTaken)
+}
+
+/// Returns false if there is none with that name. A recovery code that the device set goes with it, or it
+/// could use that to come back.
+fn remove(tx: &Transaction<'_>, space: i64, name: &str) -> Result<bool, Error> {
+    let sql = "SELECT key FROM devices WHERE space = ?1 AND name = ?2 AND name <> ''";
+    let key = tx.query_row(sql, params![space, name], |row| row.get(0));
+    let key: Option<PublicKey> = key.optional()?;
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    tx.execute("DELETE FROM recovery WHERE setter = ?1", [key])?;
+    // Including the key that was about to take the place of this one.
+    let sql = "DELETE FROM devices WHERE key = ?1 OR replaces = ?1";
+    tx.execute(sql, [key])?;
+    Ok(true)
+}
+
+/// If `caller` is a key that was sent with [`Order::Replace`], it takes the place of the old one. The
+/// device uses it only after saving it, so it no longer needs the old one.
+fn settle(tx: &Transaction<'_>, caller: &PublicKey) -> Result<(), Error> {
+    let sql = "SELECT old.key, old.name FROM devices new JOIN devices old ON old.key = new.replaces
+         WHERE new.key = ?1";
+    let old = tx.query_row(sql, [caller], |row| Ok((row.get(0)?, row.get(1)?)));
+    let old: Option<(PublicKey, String)> = old.optional()?;
+    let Some((old, name)) = old else {
+        return Ok(());
+    };
+    tx.execute("DELETE FROM devices WHERE key = ?1", [old])?;
+    let sql = "UPDATE devices SET name = ?2, replaces = NULL WHERE key = ?1";
+    tx.execute(sql, params![caller, name])?;
+    let sql = "UPDATE recovery SET setter = ?1 WHERE setter = ?2";
+    tx.execute(sql, params![caller, old])?;
+    Ok(())
+}
+
+/// What the holder of a recovery code may do.
+fn recover(tx: &Transaction<'_>, caller: &PublicKey, order: &Order) -> Result<Vec<Vec<u8>>, Error> {
+    let sql = "SELECT space, sealed FROM recovery WHERE key = ?1";
+    let found = tx.query_row(sql, [caller], |row| Ok((row.get(0)?, row.get(1)?)));
+    let (space, sealed): (i64, _) = found.optional()?.ok_or(Error::NotAllowed)?;
+    let Order::Recover(device, name) = order else {
+        return Ok(vec![sealed]);
+    };
+    let sql = "UPDATE recovery SET setter = ?2 WHERE space = ?1";
+    tx.execute(sql, params![space, device])?;
+    // The new phone may well have the name of the lost one.
+    remove(tx, space, name)?;
+    admit(tx, space, device, name, Rights::Manage)?;
+    Ok(Vec::new())
+}
+
+/// Moves `device` to a new space and deletes the old one. With the old space used again, other devices
+/// would not notice that it lacks what they sent.
+///
+/// `key` is for `device` too. Both work until it is used, because the answer to this may get lost.
+fn replace(
+    tx: &Transaction<'_>,
+    old: i64,
+    device: &PublicKey,
+    key: &PublicKey,
+) -> Result<(), Error> {
+    let sql = "SELECT name FROM spaces WHERE id = ?1";
+    let name: String = tx.query_row(sql, [old], |row| row.get(0))?;
+    // No other space has an empty name. The number is higher than that of any other.
+    tx.execute("INSERT INTO spaces (name) VALUES ('')", [])?;
+    let new = tx.last_insert_rowid();
+    let sql = "UPDATE devices SET space = ?1 WHERE key = ?2";
+    tx.execute(sql, params![new, device])?;
+    for table in ["records", "recovery", "devices"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE space = ?1"), [old])?;
+    }
+    tx.execute("DELETE FROM spaces WHERE id = ?1", [old])?;
+    let sql = "UPDATE spaces SET name = ?2 WHERE id = ?1";
+    tx.execute(sql, params![new, name])?;
+    let sql =
+        "INSERT INTO devices (key, space, name, manages, replaces) VALUES (?1, ?2, '', 1, ?3)";
+    tx.execute(sql, params![key, new, device])?;
+    Ok(())
 }
 
 /// How far `space` has counted, or `None` if it never gave out `known`.
@@ -484,11 +799,9 @@ mod tests {
     struct Local(RelayServer, PublicKey);
 
     fn local() -> Result<Local, Error> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(FILE.schema)?;
-        let server = RelayServer::new(conn)?;
+        let server = RelayServer::in_memory()?;
         server.start()?;
-        server.add_device("todo", "phone", "localhost:1")?;
+        server.add_device("todo", "phone", "localhost:1", Rights::Manage)?;
         let key = "SELECT key FROM devices";
         let key = server.lock().query_row(key, [], |row| row.get(0))?;
         Ok(Local(server, key))
@@ -611,7 +924,7 @@ mod tests {
         let Local(server, _) = local()?;
         let listener = TcpListener::bind("127.0.0.1:0").map_err(Error::relay)?;
         let address = listener.local_addr().map_err(Error::relay)?.to_string();
-        let link = server.add_device("todo", "laptop", &address)?;
+        let link = server.add_device("todo", "laptop", &address, Rights::Manage)?;
         thread::spawn(move || server.serve(&listener, |e| eprintln!("{e}")).map(drop));
 
         // Only this thread's clock is wrong, so the relay keeps the real time.
@@ -647,6 +960,147 @@ mod tests {
         let page = relay.pull(&Checkpoint::default(), 0);
         assert!(write_reply(&page)?.len() < crate::channel::MAX_MESSAGE);
         Ok(())
+    }
+
+    #[test]
+    fn everyone_can_do_only_what_is_theirs() -> Result<(), Error> {
+        let Local(server, phone) = local()?;
+        let (guest, holder, server_only, stranger) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+        let space = space_of(&server.lock(), &phone)?;
+        server.write(|tx| admit(tx, space, &server_only, "server", Rights::SyncOnly))?;
+        let other = "SELECT key FROM devices WHERE name = 'other'";
+        server.add_device("work", "other", "localhost:1", Rights::Manage)?;
+        let other = server.lock().query_row(other, [], |row| row.get(0))?;
+        server.obey(&phone, Order::Invite(guest))?;
+        server.obey(&phone, Order::SetRecovery(holder, vec![7]))?;
+
+        let manage: [fn() -> Order; 9] = [
+            || Order::Devices,
+            || Order::Remove("phone".into()),
+            || Order::Replace([9; 32]),
+            || Order::Invite([9; 32]),
+            || Order::Request([1; 32]),
+            || Order::Admit {
+                guest: [1; 32],
+                device: [9; 32],
+                name: "thief".into(),
+                answer: vec![1],
+            },
+            || Order::Deny([1; 32]),
+            || Order::HasRecovery,
+            || Order::SetRecovery([9; 32], vec![1]),
+        ];
+        for caller in [guest, holder, server_only, stranger] {
+            for order in manage {
+                let result = server.obey(&caller, order());
+                assert!(matches!(result, Err(Error::NotAllowed)), "{result:?}");
+            }
+        }
+        for caller in [guest, holder, stranger] {
+            let known = Checkpoint::default();
+            assert!(matches!(
+                server.pull(&caller, &known, 0),
+                Err(Error::NotAllowed)
+            ));
+            let pushed = server.push(&caller, &known, &[upload(1, 0, 1)]);
+            assert!(matches!(pushed, Err(Error::NotAllowed)));
+        }
+        for caller in [phone, guest, server_only, stranger] {
+            for order in [Order::Sealed, Order::Recover([9; 32], "thief".into())] {
+                let result = server.obey(&caller, order);
+                assert!(matches!(result, Err(Error::NotAllowed)), "{result:?}");
+            }
+        }
+        for caller in [phone, holder, server_only, stranger] {
+            for order in [Order::Ask(vec![1]), Order::Answer] {
+                let result = server.obey(&caller, order);
+                assert!(matches!(result, Err(Error::Expired)), "{result:?}");
+            }
+        }
+        // Another space of the same relay cannot meddle either.
+        server.obey(&guest, Order::Ask(vec![5]))?;
+        for order in [Order::Request(guest), manage[5]()] {
+            let result = server.obey(&other, order);
+            assert!(matches!(result, Err(Error::Expired)), "{result:?}");
+        }
+        server.obey(&other, Order::Deny(guest))?;
+        let removed = server.obey(&other, Order::Remove("phone".into()))?;
+        assert_eq!(removed, [[0_u8; 0]; 0]);
+        assert_eq!(server.obey(&phone, Order::Request(guest))?, [[5]]);
+        for known in [phone, guest, holder, server_only, other] {
+            assert!(server.knows(&known)?);
+        }
+        assert!(!server.knows(&stranger)?);
+
+        // Replacing the space shuts out everyone who had anything to do with the old one.
+        server.obey(&phone, Order::Replace([8; 32]))?;
+        for gone in [guest, holder, server_only] {
+            assert!(!server.knows(&gone)?);
+        }
+        assert!(server.knows(&phone)? && server.knows(&other)?);
+        assert_eq!(server.obey(&phone, Order::Devices)?, [b"phone"]);
+
+        // The old key ends when the new one is used, not before.
+        server.write(|tx| settle(tx, &phone))?;
+        assert!(server.knows(&phone)?);
+        server.write(|tx| settle(tx, &[8; 32]))?;
+        assert!(!server.knows(&phone)?);
+        assert_eq!(server.obey(&[8; 32], Order::Devices)?, [b"phone"]);
+        // Removing the device in between removes both of its keys.
+        server.obey(&[8; 32], Order::Replace([7; 32]))?;
+        assert_eq!(server.devices()?.len(), 2);
+        assert!(server.remove_device("todo", "phone")?);
+        assert!(!server.knows(&[8; 32])? && !server.knows(&[7; 32])?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_invite_is_used_once_and_does_not_last() -> Result<(), Error> {
+        let Local(server, phone) = local()?;
+        let ask = |guest, what: &[u8]| server.obey(&[guest; 32], Order::Ask(what.to_vec()));
+        for guest in 0..=MAX_INVITES {
+            let guest = u8::try_from(guest).unwrap_or(0);
+            server.obey(&phone, Order::Invite([guest; 32]))?;
+        }
+        // The first had to go for the last.
+        assert!(matches!(ask(0, &[1]), Err(Error::Expired)));
+        ask(1, &[1])?;
+        ask(1, &[1])?;
+        assert!(matches!(ask(1, &[2]), Err(Error::Expired)));
+        assert!(matches!(ask(2, &[2; MAX_NOTE + 1]), Err(Error::Expired)));
+        assert_eq!(server.obey(&phone, Order::Request([1; 32]))?, [[1]]);
+        for invite in lock(&server.0.invites).iter_mut() {
+            invite.until = Instant::now();
+        }
+        assert!(!server.knows(&[1; 32])?);
+        let result = server.obey(&phone, Order::Request([1; 32]));
+        assert!(matches!(result, Err(Error::Expired)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_space_has_room_for_a_limited_number_of_devices() -> Result<(), Error> {
+        let Local(server, _) = local()?;
+        let add = |name: &str| server.add_device("todo", name, "localhost:1", Rights::Manage);
+        for n in 1..MAX_DEVICES {
+            add(&n.to_string())?;
+        }
+        assert!(add("one more").is_err());
+        server.remove_device("todo", "phone")?;
+        assert!(matches!(add("1"), Err(Error::NameTaken)));
+        let long = "a".repeat(MAX_NAME + 1);
+        for name in [
+            "",
+            " \u{200d}",
+            "a\nb",
+            "a\u{202e}b",
+            "a\u{200b}",
+            "\u{2028}a",
+            &long,
+        ] {
+            assert!(matches!(add(name), Err(Error::InvalidName(_))));
+        }
+        add("one more").map(drop)
     }
 
     #[test]

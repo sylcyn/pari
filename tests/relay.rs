@@ -3,14 +3,17 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use syncato::{
-    Answer, Checkpoint, Collection, Error, Key, Relay, RelayServer, Syncato, Transport, Upload,
-    record,
+    Answer, Checkpoint, Collection, Error, Key, Relay, RelayServer, Rights, Syncato, Transport,
+    Upload, record,
 };
+
+mod common;
+use common::{Folder, serve};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -40,45 +43,8 @@ fn titles(tasks: &Collection<Task>) -> Result<Vec<String>> {
     Ok(found.into_iter().map(|t| t.title.clone()).collect())
 }
 
-/// A folder that goes away with the test, or with the build folder if a relay still uses it.
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> Result<Self> {
-        let name = format!(
-            "syncato-relay-{}",
-            Syncato::in_memory(Key::none())?
-                .collection()
-                .add(&task(""))?
-        );
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-
-    fn file(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
-    }
-}
-
-/// Serves until the test program ends.
-fn serve(file: &Path) -> Result<(RelayServer, SocketAddr)> {
-    let server = RelayServer::open(file)?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    let serving = server.clone();
-    std::thread::spawn(move || serving.serve(&listener, |e| eprintln!("{e}")).map(drop));
-    Ok((server, address))
-}
-
 fn join(server: &RelayServer, space: &str, name: &str, at: SocketAddr) -> Result<Relay> {
-    let link = server.add_device(space, name, &at.to_string())?;
+    let link = server.add_device(space, name, &at.to_string(), Rights::Manage)?;
     Ok(Relay::new(link.as_str())?)
 }
 
@@ -162,7 +128,7 @@ fn a_relay_restored_from_a_backup_gets_everything_back() -> Result {
     let folder = Folder::new()?;
     let (file, backup) = (folder.file("relay.db"), folder.file("backup.db"));
     let (server, at) = serve(&file)?;
-    let link = server.add_device("todo", "phone", &at.to_string())?;
+    let link = server.add_device("todo", "phone", &at.to_string(), Rights::Manage)?;
     let (phone, tasks) = device()?;
     tasks.add(&task("a"))?;
     phone.sync_with(&mut Relay::new(link.as_str())?)?;
@@ -192,7 +158,7 @@ fn a_link_works_only_with_its_relay_and_never_prints() -> Result {
     let folder = Folder::new()?;
     let (server, at) = serve(&folder.file("one.db"))?;
     let (_, other_at) = serve(&folder.file("two.db"))?;
-    let link = server.add_device("todo", "phone", &at.to_string())?;
+    let link = server.add_device("todo", "phone", &at.to_string(), Rights::Manage)?;
     let text = link.as_str();
     let secret = &text[9..137];
     let relay = Relay::new(&format!(" {text}\n"))?;
@@ -247,7 +213,9 @@ fn a_link_works_only_with_its_relay_and_never_prints() -> Result {
         ("todo", "b", "http://a:7700"),
     ] {
         assert!(
-            server.add_device(space, name, address).is_err(),
+            server
+                .add_device(space, name, address, Rights::Manage)
+                .is_err(),
             "{space} {name} {address}"
         );
     }
@@ -299,12 +267,28 @@ fn strangers_get_nothing_and_cannot_hold_up_devices() -> Result {
     for bytes in [
         &b"GET / HTTP/1.1\r\n\r\n"[..],
         &[255; 9_000],
-        &[0, 0],
         &[0, 65],
         &handshake,
     ] {
         assert!(send(at, bytes)? < Duration::from_secs(5));
     }
+    // An empty message gets the relay's public key, which a recovery code needs, and nothing more.
+    let mut curious = TcpStream::connect(at)?;
+    curious.write_all(&[0, 0])?;
+    let mut answer = [0; 34];
+    curious.read_exact(&mut answer)?;
+    let link = server.add_device("other", "phone", &at.to_string(), Rights::Manage)?;
+    let public = link.as_str().get(9..73).ok_or("no key")?;
+    let public = (0..64)
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&public[at..at + 2], 16));
+    assert_eq!(answer[..2], [0, 32]);
+    assert_eq!(
+        answer[2..],
+        public.collect::<std::result::Result<Vec<_>, _>>()?
+    );
+    curious.write_all(&[0, 0])?;
+    assert!(!matches!(curious.read(&mut answer), Ok(1..)));
     // Someone who says nothing, and someone who sends one byte at a time, are cut off together.
     std::thread::scope(|scope| {
         let silent = scope.spawn(move || send(at, &[]).map_err(|e| e.to_string()));
@@ -347,7 +331,12 @@ fn a_changed_byte_ends_the_connection_and_loses_nothing() -> Result {
     let folder = Folder::new()?;
     let (server, at) = serve(&folder.file("relay.db"))?;
     let between = TcpListener::bind("127.0.0.1:0")?;
-    let link = server.add_device("todo", "phone", &between.local_addr()?.to_string())?;
+    let link = server.add_device(
+        "todo",
+        "phone",
+        &between.local_addr()?.to_string(),
+        Rights::Manage,
+    )?;
     std::thread::spawn(move || -> std::io::Result<()> {
         for position in [2, 60, 110, 200, 400, usize::MAX] {
             let (mut device, _) = between.accept()?;
@@ -556,7 +545,12 @@ fn a_backup_taken_right_after_a_crash_has_everything() -> Result {
     let (file, copy) = (folder.file("relay.db"), folder.file("backup.db"));
     let (file_name, copy_name) = (file.to_str().ok_or("name")?, copy.to_str().ok_or("name")?);
     let program = Program::start(&file, "127.0.0.1:0")?;
-    let link = RelayServer::open(&file)?.add_device("todo", "phone", &program.1.to_string())?;
+    let link = RelayServer::open(&file)?.add_device(
+        "todo",
+        "phone",
+        &program.1.to_string(),
+        Rights::Manage,
+    )?;
     let (db, tasks) = device()?;
     tasks.add(&task("a"))?;
     db.sync_with(&mut Relay::new(link.as_str())?)?;

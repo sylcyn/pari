@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::channel::{Channel, MAX_MESSAGE, PATIENCE, PublicKey, SecretKey, broken};
+use crate::channel::{Channel, MAX_MESSAGE, PATIENCE, PublicKey, SecretKey, ask_key, broken};
 use crate::error::Error;
 use crate::id::now_ms;
 use crate::sync::{Answer, Checkpoint, Page, Receipt, Transport, Upload};
-use crate::wire::{self, Reply};
+use crate::wire::{self, List, Order, Reply};
 
 const PREFIX: &str = "syncato1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,21 +22,13 @@ pub const MAX_UPLOAD: usize = MAX_MESSAGE - 2 * 1024 * 1024;
 /// Lets one device reach one relay. Make one with [`RelayServer::add_device`](crate::RelayServer).
 ///
 /// Whoever has it can read and replace what the device's space on the relay contains, though not
-/// understand it without the [`Key`](crate::Key). Keep it where you keep the key.
+/// understand it without the [`Key`](crate::Key). [`Syncato::connect`](crate::Syncato::connect) keeps it
+/// inside the encrypted file.
 pub struct Link(Zeroizing<String>);
 
 impl Link {
     pub(crate) fn new(relay: &PublicKey, device: &SecretKey, address: &str) -> Result<Self, Error> {
-        let mut text = Zeroizing::new(String::with_capacity(200 + address.len()));
-        text.push_str(PREFIX);
-        text.push('.');
-        for byte in relay.iter().chain(device.iter()) {
-            for digit in [byte >> 4, byte & 15] {
-                text.extend(char::from_digit(digit.into(), 16));
-            }
-        }
-        text.push('.');
-        text.push_str(address);
+        let text = write_keys(PREFIX, &[relay, device], address);
         Parts::read(&text)?;
         Ok(Self(text))
     }
@@ -63,36 +55,75 @@ impl fmt::Debug for Link {
 }
 
 /// What a [`Link`] says.
-struct Parts {
-    relay: PublicKey,
-    device: SecretKey,
-    address: String,
+pub struct Parts {
+    pub relay: PublicKey,
+    pub device: SecretKey,
+    pub address: String,
 }
 
 impl Parts {
-    fn read(text: &str) -> Result<Self, Error> {
-        let read = || {
-            let text = text.trim().strip_prefix(PREFIX)?.strip_prefix('.')?;
-            let (keys, address) = text.split_once('.')?;
-            let (host, port) = address.rsplit_once(':')?;
-            let odd = |c: char| c.is_whitespace() || c.is_control() || c == '/';
-            if host.is_empty() || host.contains(odd) || port.parse::<u16>().ok()? == 0 {
-                return None;
-            }
-            let mut digits = keys.bytes().map(|digit| char::from(digit).to_digit(16));
-            let mut both = Zeroizing::new([[0; 32]; 2]);
-            for byte in both.as_flattened_mut() {
-                let value = digits.next()?? * 16 + digits.next()??;
-                *byte = u8::try_from(value).ok()?;
-            }
-            digits.next().is_none().then(|| Self {
-                relay: both[0],
-                device: Zeroizing::new(both[1]),
-                address: address.to_owned(),
-            })
-        };
-        read().ok_or(Error::InvalidLink)
+    pub fn read(text: &str) -> Result<Self, Error> {
+        let (keys, address) = read_keys::<2>(PREFIX, text).ok_or(Error::InvalidLink)?;
+        Ok(Self {
+            relay: keys[0],
+            device: Zeroizing::new(keys[1]),
+            address,
+        })
     }
+}
+
+/// Some keys and the relay's address as text.
+pub fn write_keys(prefix: &str, keys: &[&[u8; 32]], address: &str) -> Zeroizing<String> {
+    let mut text = Zeroizing::new(String::with_capacity(300 + address.len()));
+    text.push_str(prefix);
+    text.push('.');
+    for byte in keys.iter().copied().flatten() {
+        for digit in [byte >> 4, byte & 15] {
+            text.extend(char::from_digit(digit.into(), 16));
+        }
+    }
+    text.push('.');
+    text.push_str(address);
+    text
+}
+
+pub fn read_keys<const N: usize>(
+    prefix: &str,
+    text: &str,
+) -> Option<(Zeroizing<[[u8; 32]; N]>, String)> {
+    let text = text.trim().strip_prefix(prefix)?.strip_prefix('.')?;
+    let (digits, address) = text.split_once('.')?;
+    let mut digits = digits.bytes().map(|digit| char::from(digit).to_digit(16));
+    let mut keys = Zeroizing::new([[0; 32]; N]);
+    for byte in keys.as_flattened_mut() {
+        let value = digits.next()?? * 16 + digits.next()??;
+        *byte = u8::try_from(value).ok()?;
+    }
+    (digits.next().is_none() && is_address(address)).then(|| (keys, address.to_owned()))
+}
+
+pub fn is_address(text: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '/';
+    text.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !host.contains(odd) && port.parse::<u16>().is_ok_and(|port| port != 0)
+    })
+}
+
+fn open_stream(address: &str) -> Result<TcpStream, Error> {
+    let addresses = address.to_socket_addrs();
+    let mut result = Err(Error::relay("the relay's address was not found"));
+    for address in addresses.map_err(Error::relay)? {
+        result = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(Error::relay);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+/// The public key of the relay at `address`, if it says the truth.
+pub fn key_at(address: &str) -> Result<PublicKey, Error> {
+    ask_key(&open_stream(address)?)
 }
 
 /// Reaches a [`RelayServer`](crate::RelayServer) over the network.
@@ -110,20 +141,16 @@ pub struct Relay {
 impl Relay {
     /// Uses the text of a [`Link`]. White space around it does not matter.
     pub fn new(link: &str) -> Result<Self, Error> {
-        let link = Parts::read(link)?;
-        Ok(Self { link, open: None })
+        Parts::read(link).map(Self::to)
+    }
+
+    pub(crate) const fn to(link: Parts) -> Self {
+        Self { link, open: None }
     }
 
     fn connect(&self) -> Result<Channel, Error> {
-        let addresses = self.link.address.to_socket_addrs();
-        let mut result = Err(Error::relay("the relay's address was not found"));
-        for address in addresses.map_err(Error::relay)? {
-            result = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(Error::relay);
-            if result.is_ok() {
-                break;
-            }
-        }
-        let mut channel = Channel::connect(result?.into(), &self.link.device, &self.link.relay)?;
+        let stream = open_stream(&self.link.address)?;
+        let mut channel = Channel::connect(stream.into(), &self.link.device, &self.link.relay)?;
         let relay = wire::read_welcome(&channel.receive(PATIENCE)?).map_err(not_damaged)?;
         let device = now_ms();
         if device.abs_diff(relay) > MAX_CLOCK_ERROR_MS {
@@ -142,6 +169,11 @@ impl Relay {
         let reply = wire::read_reply(&channel.receive(PATIENCE)?).map_err(not_damaged)?;
         self.open = Some((channel, Instant::now()));
         Ok(reply)
+    }
+
+    pub(crate) fn order(&mut self, order: &Order) -> Result<Vec<Vec<u8>>, Error> {
+        let List(items) = self.ask(&order.write()?)?.ok_or_else(broken)?;
+        Ok(items)
     }
 }
 

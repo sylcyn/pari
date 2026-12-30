@@ -19,7 +19,7 @@ pub struct Kind {
 const RECORDS: Kind = Kind {
     // "Sync" in ASCII.
     application_id: 0x5379_6e63,
-    format: 4,
+    format: 5,
     schema: "
 CREATE TABLE syncato_rows (
     id BLOB NOT NULL PRIMARY KEY,
@@ -201,6 +201,12 @@ impl Rows for SqliteRows<'_> {
              ON CONFLICT (id) DO UPDATE SET mark = excluded.mark, data = excluded.data",
             params![id, group, row.mark, row.data],
         )?;
+        Ok(())
+    }
+
+    fn remove(&mut self, id: &RowId) -> Result<(), Error> {
+        let sql = "DELETE FROM syncato_rows WHERE id = ?1";
+        self.0.execute(sql, [id])?;
         Ok(())
     }
 

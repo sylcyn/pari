@@ -1,16 +1,33 @@
 //! What a device and a relay say to each other inside a [`Channel`](crate::channel::Channel).
 
+use crate::channel::PublicKey;
 use crate::error::Error;
 use crate::sync::{Answer, BATCH_RECORDS, Checkpoint, Download, Page, Receipt, Upload};
 use crate::value::{Reader, write_bytes, write_len};
 
 const PULL: u8 = 1;
 const PUSH: u8 = 2;
+const DEVICES: u8 = 3;
+const REMOVE: u8 = 4;
+const REPLACE: u8 = 5;
+const INVITE: u8 = 6;
+const REQUEST: u8 = 7;
+const ADMIT: u8 = 8;
+const DENY: u8 = 9;
+const HAS_RECOVERY: u8 = 10;
+const SET_RECOVERY: u8 = 11;
+const ASK: u8 = 12;
+const ANSWER: u8 = 13;
+const SEALED: u8 = 14;
+const RECOVER: u8 = 15;
 
 const DONE: u8 = 0;
 const START_OVER: u8 = 1;
 const NOT_ALLOWED: u8 = 2;
 const FAILED: u8 = 3;
+const NAME_TAKEN: u8 = 4;
+const EXPIRED: u8 = 5;
+const INVALID_CODE: u8 = 6;
 
 const STORED: u8 = 0;
 const OUTDATED: u8 = 1;
@@ -19,6 +36,124 @@ const REFUSED: u8 = 2;
 pub enum Request {
     Pull(Checkpoint, u64),
     Push(Checkpoint, Vec<Upload>),
+    Order(Order),
+}
+
+/// Everything that is not about records. The answer is a [`List`].
+pub enum Order {
+    // From a device that may manage others.
+    /// The names of all devices, with the caller's first.
+    Devices,
+    /// Answers with one item if there was a device with that name.
+    Remove(String),
+    /// Gives the caller a new, empty space and deletes the old one with everyone in it. Once the caller
+    /// uses this key, its present one ends.
+    Replace(PublicKey),
+    /// Lets a new device ask to join. It calls with this key.
+    Invite(PublicKey),
+    /// Answers with what the new device asked, once it has.
+    Request(PublicKey),
+    Admit {
+        guest: PublicKey,
+        device: PublicKey,
+        name: String,
+        answer: Vec<u8>,
+    },
+    Deny(PublicKey),
+    /// Answers with one item if there is a recovery code.
+    HasRecovery,
+    /// Whoever calls with this key gets what is sealed, and may let one device in.
+    SetRecovery(PublicKey, Vec<u8>),
+
+    // From a new device.
+    Ask(Vec<u8>),
+    /// Answers with what the other device said, once it has.
+    Answer,
+
+    // From someone with the recovery code.
+    Sealed,
+    Recover(PublicKey, String),
+}
+
+impl Order {
+    pub fn write(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        match self {
+            Self::Devices => out.push(DEVICES),
+            Self::Remove(name) => {
+                out.push(REMOVE);
+                write_bytes(&mut out, name.as_bytes())?;
+            }
+            Self::Replace(key) => out.extend([&[REPLACE][..], key].concat()),
+            Self::Invite(guest) => out.extend([&[INVITE][..], guest].concat()),
+            Self::Request(guest) => out.extend([&[REQUEST][..], guest].concat()),
+            Self::Admit {
+                guest,
+                device,
+                name,
+                answer,
+            } => {
+                out.extend([&[ADMIT][..], guest, device].concat());
+                write_bytes(&mut out, name.as_bytes())?;
+                write_bytes(&mut out, answer)?;
+            }
+            Self::Deny(guest) => out.extend([&[DENY][..], guest].concat()),
+            Self::HasRecovery => out.push(HAS_RECOVERY),
+            Self::SetRecovery(key, sealed) => {
+                out.extend([&[SET_RECOVERY][..], key].concat());
+                write_bytes(&mut out, sealed)?;
+            }
+            Self::Ask(request) => {
+                out.push(ASK);
+                write_bytes(&mut out, request)?;
+            }
+            Self::Answer => out.push(ANSWER),
+            Self::Sealed => out.push(SEALED),
+            Self::Recover(device, name) => {
+                out.extend([&[RECOVER][..], device].concat());
+                write_bytes(&mut out, name.as_bytes())?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn read(kind: u8, from: &mut Reader<'_>) -> Result<Self, Error> {
+        Ok(match kind {
+            DEVICES => Self::Devices,
+            REMOVE => Self::Remove(from.text()?),
+            REPLACE => Self::Replace(from.array()?),
+            INVITE => Self::Invite(from.array()?),
+            REQUEST => Self::Request(from.array()?),
+            ADMIT => Self::Admit {
+                guest: from.array()?,
+                device: from.array()?,
+                name: from.text()?,
+                answer: from.bytes()?.to_vec(),
+            },
+            DENY => Self::Deny(from.array()?),
+            HAS_RECOVERY => Self::HasRecovery,
+            SET_RECOVERY => Self::SetRecovery(from.array()?, from.bytes()?.to_vec()),
+            ASK => Self::Ask(from.bytes()?.to_vec()),
+            ANSWER => Self::Answer,
+            SEALED => Self::Sealed,
+            RECOVER => Self::Recover(from.array()?, from.text()?),
+            _ => return Err(Error::Damaged),
+        })
+    }
+}
+
+/// The answer to an [`Order`], often empty.
+pub struct List(pub Vec<Vec<u8>>);
+
+impl Reply for List {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        write_len(out, self.0.len())?;
+        self.0.iter().try_for_each(|item| write_bytes(out, item))
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Self, Error> {
+        read_list(from, |from| Ok(from.bytes()?.to_vec())).map(Self)
+    }
 }
 
 impl Request {
@@ -37,7 +172,7 @@ impl Request {
                 })?;
                 Self::Push(known, records)
             }
-            _ => return Err(Error::Damaged),
+            kind => Self::Order(Order::read(kind, &mut from)?),
         };
         end(&from)?;
         Ok(request)
@@ -137,6 +272,9 @@ pub fn write_reply(result: &Result<Option<impl Reply>, Error>) -> Result<Vec<u8>
         }
         Ok(None) => vec![START_OVER],
         Err(Error::NotAllowed) => vec![NOT_ALLOWED],
+        Err(Error::NameTaken) => vec![NAME_TAKEN],
+        Err(Error::Expired) => vec![EXPIRED],
+        Err(Error::InvalidCode) => vec![INVALID_CODE],
         Err(_) => vec![FAILED],
     })
 }
@@ -147,6 +285,9 @@ pub fn read_reply<T: Reply>(bytes: &[u8]) -> Result<Option<T>, Error> {
         DONE => Some(T::read(&mut from)?),
         START_OVER => None,
         NOT_ALLOWED => return Err(Error::NotAllowed),
+        NAME_TAKEN => return Err(Error::NameTaken),
+        EXPIRED => return Err(Error::Expired),
+        INVALID_CODE => return Err(Error::InvalidCode),
         FAILED => return Err(Error::relay("the relay has a problem with its storage")),
         _ => return Err(Error::Damaged),
     };

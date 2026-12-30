@@ -49,6 +49,11 @@ impl Key {
         Self(Zeroizing::new([0; 32]))
     }
 
+    /// Whether it is a key and not [`Self::none`].
+    pub(crate) fn is_some(&self) -> bool {
+        *self.0 != [0; 32]
+    }
+
     /// The secret bytes, for keeping in a secret store.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -73,7 +78,7 @@ impl Secrets {
         // Another way of sealing needs other names here, so that no version misreads another's data.
         let derive = |purpose| Zeroizing::new(blake3::derive_key(purpose, key.as_bytes()));
         Self {
-            seal: (*key.0 != [0; 32]).then(|| derive("syncato.v1.seal")),
+            seal: key.is_some().then(|| derive("syncato.v1.seal")),
             name: derive("syncato.v1.name"),
         }
     }

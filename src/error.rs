@@ -17,7 +17,7 @@ pub enum Error {
     /// Stored data does not match what was saved.
     Damaged,
     /// Records of this kind were saved before it became unencrypted, or the other way round. See
-    /// [`record!`](crate::record!).
+    /// [`record!`](crate::record!). Or a device with a key and one without tried to share records.
     EncryptionChanged,
     /// The file belongs to another program, or has another purpose. Its contents were not changed.
     NotSyncato,
@@ -30,7 +30,8 @@ pub enum Error {
         /// The field's name.
         field: String,
     },
-    /// A field name is empty or starts with `$`.
+    /// A field name is empty or starts with `$`, or a device name is empty, longer than 100 bytes or
+    /// contains control characters or invisible ones.
     InvalidName(String),
     /// The record is larger than [`MAX_RECORD_BYTES`](crate::MAX_RECORD_BYTES).
     TooLarge,
@@ -42,7 +43,18 @@ pub enum Error {
     InvalidId,
     /// The text is not a link to a relay.
     InvalidLink,
-    /// The relay does not let this device in, normally because its owner removed it.
+    /// The text is not a code from another device, or not the current recovery code of this space.
+    InvalidCode,
+    /// The code for a new device can no longer be used: 10 minutes have passed, it was used already, or
+    /// the other device said no. It also ends when the relay restarts, the key is replaced or eight newer
+    /// codes were made.
+    Expired,
+    /// Another device already has that name.
+    NameTaken,
+    /// This database has no link to a relay yet.
+    NotConnected,
+    /// The relay does not let this device in, normally because it was removed. If it could sync until
+    /// now, it may do only that.
     NotAllowed,
     /// The clocks of this device and the relay are more than 10 minutes apart. The newest edit wins,
     /// so a wrong clock would make the wrong one win. Both are in milliseconds since 1970.
@@ -87,13 +99,17 @@ impl fmt::Display for Error {
             Self::WrongType { id, field } => {
                 write!(f, "field `{field}` of record {id} has another type")
             }
-            Self::InvalidName(name) => write!(f, "`{name}` cannot be a field name"),
+            Self::InvalidName(name) => write!(f, "`{name}` cannot be a name"),
             Self::TooLarge => f.write_str("the record is too large"),
             Self::Busy => f.write_str("the database was used inside a change to it"),
             Self::NoRandomNumbers => f.write_str("the system has no secure random numbers"),
             Self::InvalidId => f.write_str("not a record ID"),
             Self::InvalidLink => f.write_str("not a link to a relay"),
-            Self::NotAllowed => f.write_str("the relay does not let this device in"),
+            Self::InvalidCode => f.write_str("not a valid code"),
+            Self::Expired => f.write_str("the code can no longer be used"),
+            Self::NameTaken => f.write_str("another device already has that name"),
+            Self::NotConnected => f.write_str("this device is not connected to a relay"),
+            Self::NotAllowed => f.write_str("the relay does not allow this device to do that"),
             Self::WrongClock { device, relay } => {
                 let minutes = device.abs_diff(*relay) / 60_000;
                 let way = if device > relay { "ahead of" } else { "behind" };

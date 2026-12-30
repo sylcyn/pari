@@ -140,6 +140,8 @@ struct Progress {
     damaged: BTreeSet<RowId>,
     refused: BTreeSet<RowId>,
     pages: usize,
+    /// Treats records in an unknown format as damaged, instead of stopping there.
+    skip_unknown: bool,
 }
 
 /// Where syncing stands with one row.
@@ -202,19 +204,29 @@ impl Syncato {
     /// If a newer version of your app has synced a record that this one cannot read, everything
     /// else is still sent, and the result is [`Error::UnknownFormat`].
     ///
-    /// Devices must open their databases with the same [`Key`](crate::Key). Records of a kind that is
+    /// With the feature `relay`, `connect` and `sync` are simpler. This is for a [`Transport`] of your
+    /// own. Devices must then share a key: open their databases with the same [`Key`](crate::Key),
+    /// or let them join each other. Records of a kind that is
     /// [unencrypted](crate::record!) arrive once the app has used its [collection](Self::collection), so
     /// do that before the first sync. Until then they count as damaged.
     pub fn sync_with(&self, transport: &mut impl Transport) -> Result<SyncReport, Error> {
-        let mut report = Progress::default();
+        self.exchange(transport, false)
+    }
+
+    /// See [`Self::sync_with`] and [`Progress::skip_unknown`].
+    pub(crate) fn exchange(
+        &self,
+        transport: &mut impl Transport,
+        skip_unknown: bool,
+    ) -> Result<SyncReport, Error> {
+        let mut report = Progress {
+            skip_unknown,
+            ..Progress::default()
+        };
         self.choose_wanted()?;
         for round in 0..MAX_ROUNDS {
             if round == START_OVER {
-                self.write(|rows| {
-                    let mut about = self.about(rows)?;
-                    about.start_over()?;
-                    self.set_about(rows, &about)
-                })?;
+                self.start_over()?;
             }
             let (place, all_read) = self.pull(transport, &mut report)?;
             let all_sent = self.push(transport, &place, &mut report)?;
@@ -233,6 +245,15 @@ impl Syncato {
         Err(Error::relay(
             "the relay keeps saying that records are outdated",
         ))
+    }
+
+    /// Makes the next sync compare every record again.
+    pub(crate) fn start_over(&self) -> Result<(), Error> {
+        self.write(|rows| {
+            let mut about = self.about(rows)?;
+            about.start_over()?;
+            self.set_about(rows, &about)
+        })
     }
 
     /// Returns the place reached, and false if it has a record in a format that is not known here.
@@ -280,8 +301,8 @@ impl Syncato {
     }
 
     /// Saves a page together with the place reached, so that neither is ever without the other.
-    /// Returns that place. Stops before a record in an unknown format and then returns false. Returns `None` if the place
-    /// is no longer where the page was fetched from.
+    /// Returns that place. Stops before a record in an unknown format and then returns false. Returns
+    /// `None` if the place is no longer where the page was fetched from.
     fn receive(
         &self,
         page: &Page,
@@ -296,7 +317,7 @@ impl Syncato {
                 return Ok(None);
             }
             for record in &page.records {
-                match self.receive_one(rows, place.line, record) {
+                match self.receive_one(rows, place.line, record, report.skip_unknown) {
                     Ok(change) => changes.extend(change),
                     Err(Error::Damaged) => drop(report.damaged.insert(record.row)),
                     Err(Error::UnknownFormat) => {
@@ -325,6 +346,7 @@ impl Syncato {
         rows: &mut dyn Rows,
         line: Line,
         record: &Download,
+        skip_unknown: bool,
     ) -> Result<Option<Change>, Error> {
         let id = &record.row;
         if *id == ABOUT {
@@ -367,6 +389,10 @@ impl Syncato {
             ours => ours?,
         };
         let theirs = match self.state(id, &record.data) {
+            Err(Error::UnknownFormat) if skip_unknown => Err(Error::Damaged),
+            theirs => theirs,
+        };
+        let theirs = match theirs {
             // And a damaged one there by ours.
             Err(Error::Damaged) => {
                 if let (Some(row), Some(ours)) = (old, ours) {

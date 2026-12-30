@@ -22,11 +22,12 @@ pub type Work<'a> = &'a mut dyn FnMut(&mut dyn Rows) -> Result<(), Error>;
 
 /// Keeps the rows. Implement it to store records somewhere else.
 ///
-/// Unless the app leaves out the encryption, a store only sees encrypted records. So it can neither read nor alter one unnoticed. It can still
-/// lose one, return an old copy, or keep one from syncing by altering its mark.
+/// Unless the app leaves out the encryption, a store only sees encrypted records. So it can neither
+/// read nor alter one unnoticed. It can still lose one, return an old copy, or keep one from syncing by
+/// altering its mark.
 pub trait Store: Send {
     /// Calls `work` once, to read. It must see the rows as they were at one moment. It never calls
-    /// [`Rows::put`].
+    /// [`Rows::put`] or [`Rows::remove`].
     fn read(&mut self, work: Work<'_>) -> Result<(), Error>;
 
     /// Calls `work` once, to read and write in one step that nothing else can interrupt.
@@ -46,6 +47,9 @@ pub trait Rows {
 
     /// Adds or replaces a row. `group` is always the same for the same `id`.
     fn put(&mut self, id: &RowId, group: &RowId, row: Row) -> Result<(), Error>;
+
+    /// Removes a row, if it exists. Afterwards the same `id` can come back in another group.
+    fn remove(&mut self, id: &RowId) -> Result<(), Error>;
 
     /// Calls `each` with the data of every row in `group`, in any order. Stops at the first error
     /// and returns it.
@@ -114,6 +118,12 @@ impl Rows for MemoryRows<'_> {
 
     fn put(&mut self, id: &RowId, group: &RowId, row: Row) -> Result<(), Error> {
         let old = self.rows.insert(*id, (*group, row));
+        self.undo.push((*id, old));
+        Ok(())
+    }
+
+    fn remove(&mut self, id: &RowId) -> Result<(), Error> {
+        let old = self.rows.remove(id);
         self.undo.push((*id, old));
         Ok(())
     }
