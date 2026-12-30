@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use syncato::{Error, Id, Key, MemoryRelay, Syncato, record};
+use pari::{Error, Id, Key, MemoryRelay, Pari, record};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
 
@@ -31,7 +31,7 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Result<Self> {
         let name = Id::from_bytes(*Key::generate()?.as_bytes().first_chunk().ok_or("short")?);
-        let path = std::env::temp_dir().join(format!("syncato-{name}"));
+        let path = std::env::temp_dir().join(format!("pari-{name}"));
         std::fs::create_dir(&path)?;
         Ok(Self(path))
     }
@@ -60,7 +60,7 @@ fn contents(path: &Path) -> Result<Vec<u8>> {
 fn records_survive_a_restart_and_the_file_shows_nothing() -> Result {
     let folder = Folder::new()?;
     let id = {
-        let db = Syncato::open(folder.file(), key()?)?;
+        let db = Pari::open(folder.file(), key()?)?;
         let id = db.collection::<Task>().add(&task("secret-text"))?;
         let open = contents(&folder.file())?;
         assert!(!open.windows(6).any(|part| part == b"secret"));
@@ -72,7 +72,7 @@ fn records_survive_a_restart_and_the_file_shows_nothing() -> Result {
             .windows(6)
             .any(|part| part == b"secret")
     );
-    let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+    let tasks = Pari::open(folder.file(), key()?)?.collection::<Task>();
     assert!(
         tasks
             .get(id)?
@@ -84,11 +84,11 @@ fn records_survive_a_restart_and_the_file_shows_nothing() -> Result {
 #[test]
 fn a_wrong_key_and_the_files_of_others_are_refused_and_left_alone() -> Result {
     let folder = Folder::new()?;
-    Syncato::open(folder.file(), key()?)?
+    Pari::open(folder.file(), key()?)?
         .collection::<Task>()
         .add(&task("x"))?;
     let before = std::fs::read(folder.file())?;
-    let wrong = Syncato::open(folder.file(), Key::generate()?);
+    let wrong = Pari::open(folder.file(), Key::generate()?);
     assert!(matches!(wrong, Err(Error::WrongKey)));
     assert_eq!(std::fs::read(folder.file())?, before);
 
@@ -104,7 +104,7 @@ fn a_wrong_key_and_the_files_of_others_are_refused_and_left_alone() -> Result {
     for path in [text, other, marked] {
         let before = std::fs::read(&path)?;
         assert!(
-            matches!(Syncato::open(&path, key()?), Err(Error::NotSyncato)),
+            matches!(Pari::open(&path, key()?), Err(Error::NotPari)),
             "{path:?}"
         );
         assert_eq!(std::fs::read(&path)?, before, "{path:?}");
@@ -112,7 +112,7 @@ fn a_wrong_key_and_the_files_of_others_are_refused_and_left_alone() -> Result {
 
     rusqlite::Connection::open(folder.file())?.execute_batch("PRAGMA user_version = 1;")?;
     assert!(matches!(
-        Syncato::open(folder.file(), key()?),
+        Pari::open(folder.file(), key()?),
         Err(Error::UnknownFormat)
     ));
     Ok(())
@@ -122,7 +122,7 @@ fn a_wrong_key_and_the_files_of_others_are_refused_and_left_alone() -> Result {
 fn a_damaged_file_never_shows_a_wrong_record() -> Result {
     let folder = Folder::new()?;
     {
-        let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+        let tasks = Pari::open(folder.file(), key()?)?.collection::<Task>();
         for text in ["one", "two", "three"] {
             tasks.add(&task(text))?;
         }
@@ -136,7 +136,7 @@ fn a_damaged_file_never_shows_a_wrong_record() -> Result {
         bad[at] ^= 0x55;
         std::fs::write(&path, &bad)?;
         let read =
-            Syncato::open(&path, key()?).and_then(|db| db.collection::<Task>().query().to_vec());
+            Pari::open(&path, key()?).and_then(|db| db.collection::<Task>().query().to_vec());
         match read {
             Err(_) => refused += 1,
             Ok(found) => {
@@ -161,12 +161,12 @@ fn a_damaged_file_never_shows_a_wrong_record() -> Result {
 #[test]
 fn rows_cannot_trade_places() -> Result {
     let folder = Folder::new()?;
-    let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+    let tasks = Pari::open(folder.file(), key()?)?.collection::<Task>();
     let ids = [tasks.add(&task("one"))?, tasks.add(&task("two"))?];
     let conn = rusqlite::Connection::open(folder.file())?;
     conn.execute_batch(
-        "CREATE TEMP TABLE old AS SELECT * FROM syncato_rows WHERE in_group <> zeroblob(16);
-         UPDATE syncato_rows SET data = (SELECT data FROM old WHERE old.id <> syncato_rows.id)
+        "CREATE TEMP TABLE old AS SELECT * FROM pari_rows WHERE in_group <> zeroblob(16);
+         UPDATE pari_rows SET data = (SELECT data FROM old WHERE old.id <> pari_rows.id)
          WHERE in_group <> zeroblob(16);",
     )?;
     for id in ids {
@@ -179,7 +179,7 @@ fn rows_cannot_trade_places() -> Result {
 #[test]
 fn several_handles_lose_no_edit() -> Result {
     let folder = Folder::new()?;
-    let id = Syncato::open(folder.file(), key()?)?
+    let id = Pari::open(folder.file(), key()?)?
         .collection::<Task>()
         .add(&task("x"))?;
     let path = &folder.file();
@@ -188,7 +188,7 @@ fn several_handles_lose_no_edit() -> Result {
             .map(|_| {
                 scope.spawn(move || -> Result {
                     // Its own connection, as another program would have.
-                    let tasks = Syncato::open(path, key()?)?.collection::<Task>();
+                    let tasks = Pari::open(path, key()?)?.collection::<Task>();
                     (0..25).try_for_each(|_| tasks.update(id, |t| t.count += 1))?;
                     Ok(())
                 })
@@ -198,7 +198,7 @@ fn several_handles_lose_no_edit() -> Result {
             .into_iter()
             .try_for_each(|thread| thread.join().map_err(|_| "a thread died")?)
     })?;
-    let tasks = Syncato::open(path, key()?)?.collection::<Task>();
+    let tasks = Pari::open(path, key()?)?.collection::<Task>();
     assert_eq!(tasks.get(id)?.map(|t| t.count), Some(100));
     Ok(())
 }
@@ -211,7 +211,7 @@ fn a_new_file_can_be_opened_by_everyone_at_once() -> Result {
         let threads: Vec<_> = (0..8)
             .map(|n| {
                 scope.spawn(move || -> Result {
-                    Syncato::open(path, key()?)?
+                    Pari::open(path, key()?)?
                         .collection::<Task>()
                         .add(&task(&n.to_string()))?;
                     Ok(())
@@ -223,7 +223,7 @@ fn a_new_file_can_be_opened_by_everyone_at_once() -> Result {
             .try_for_each(|thread| thread.join().map_err(|_| "a thread died")?)
     })?;
     assert_eq!(
-        Syncato::open(path, key()?)?
+        Pari::open(path, key()?)?
             .collection::<Task>()
             .query()
             .count()?,
@@ -232,7 +232,7 @@ fn a_new_file_can_be_opened_by_everyone_at_once() -> Result {
     Ok(())
 }
 
-const CHILD: &str = "SYNCATO_TEST_CRASH_FILE";
+const CHILD: &str = "PARI_TEST_CRASH_FILE";
 
 /// Not a test of its own: the next one runs it in another process and kills it.
 #[test]
@@ -240,7 +240,7 @@ fn crash_child() -> Result {
     let Some(path) = std::env::var_os(CHILD) else {
         return Ok(());
     };
-    let tasks = Syncato::open(path, key()?)?.collection::<Task>();
+    let tasks = Pari::open(path, key()?)?.collection::<Task>();
     for n in 0.. {
         let id = tasks.add(&task(&n.to_string()))?;
         tasks.update(id, |t| t.count = n)?;
@@ -270,7 +270,7 @@ fn everything_reported_as_saved_survives_a_killed_program() -> Result {
         child.kill()?;
         child.wait()?;
 
-        let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+        let tasks = Pari::open(folder.file(), key()?)?.collection::<Task>();
         for (n, id) in &saved {
             let task = tasks.get(*id)?.ok_or("a saved record is gone")?;
             assert_eq!((task.secret_field.clone(), task.count), (n.to_string(), *n));
@@ -286,19 +286,19 @@ fn odd_paths_make_a_real_file_or_fail() -> Result {
     let path = folder
         .0
         .join("a b%20#?é.db".replace(if cfg!(windows) { '?' } else { '\0' }, ""));
-    Syncato::open(&path, key()?)?
+    Pari::open(&path, key()?)?
         .collection::<Task>()
         .add(&task("x"))?;
     assert!(path.is_file());
     assert_eq!(
-        Syncato::open(&path, key()?)?
+        Pari::open(&path, key()?)?
             .collection::<Task>()
             .query()
             .count()?,
         1
     );
-    assert!(Syncato::open("", key()?).is_err());
-    assert!(Syncato::open(&folder.0, key()?).is_err());
+    assert!(Pari::open("", key()?).is_err());
+    assert!(Pari::open(&folder.0, key()?).is_err());
     Ok(())
 }
 
@@ -307,7 +307,7 @@ fn odd_paths_make_a_real_file_or_fail() -> Result {
 fn only_the_owner_can_read_a_new_file() -> Result {
     use std::os::unix::fs::PermissionsExt;
     let folder = Folder::new()?;
-    let db = Syncato::open(folder.file(), key()?)?;
+    let db = Pari::open(folder.file(), key()?)?;
     db.collection::<Task>().add(&task("x"))?;
     let mut files = 0;
     for entry in std::fs::read_dir(folder.0.join("data"))? {
@@ -321,14 +321,14 @@ fn only_the_owner_can_read_a_new_file() -> Result {
 #[test]
 fn a_missing_key_check_is_damage_and_not_a_new_file() -> Result {
     let folder = Folder::new()?;
-    Syncato::open(folder.file(), key()?)?
+    Pari::open(folder.file(), key()?)?
         .collection::<Task>()
         .add(&task("x"))?;
     rusqlite::Connection::open(folder.file())?
-        .execute_batch("DELETE FROM syncato_rows WHERE id = zeroblob(16);")?;
+        .execute_batch("DELETE FROM pari_rows WHERE id = zeroblob(16);")?;
     for key in [Key::generate()?, key()?] {
         assert!(matches!(
-            Syncato::open(folder.file(), key),
+            Pari::open(folder.file(), key),
             Err(Error::Damaged)
         ));
     }
@@ -338,13 +338,13 @@ fn a_missing_key_check_is_damage_and_not_a_new_file() -> Result {
 #[test]
 fn one_damaged_record_does_not_hide_the_rest() -> Result {
     let folder = Folder::new()?;
-    let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+    let tasks = Pari::open(folder.file(), key()?)?.collection::<Task>();
     for text in ["one", "two", "three"] {
         tasks.add(&task(text))?;
     }
     rusqlite::Connection::open(folder.file())?.execute_batch(
-        "UPDATE syncato_rows SET data = x'01' WHERE id =
-           (SELECT max(id) FROM syncato_rows WHERE in_group <> zeroblob(16));",
+        "UPDATE pari_rows SET data = x'01' WHERE id =
+           (SELECT max(id) FROM pari_rows WHERE in_group <> zeroblob(16));",
     )?;
     assert!(matches!(tasks.query().to_vec(), Err(Error::Damaged)));
     assert!(tasks.query().count().is_err() && tasks.query().first().is_err());
@@ -358,23 +358,23 @@ fn files_sync_and_carry_on_where_they_were_and_a_damaged_row_is_repaired() -> Re
     let relay = &mut MemoryRelay::new()?;
     let (folder, other) = (Folder::new()?, Folder::new()?);
     let id = {
-        let db = Syncato::open(folder.file(), key()?)?;
+        let db = Pari::open(folder.file(), key()?)?;
         let id = db.collection().add(&task("one"))?;
         assert_eq!(db.sync_with(relay)?.sent, 1);
         id
     };
-    let db = Syncato::open(folder.file(), key()?)?;
+    let db = Pari::open(folder.file(), key()?)?;
     let report = db.sync_with(relay)?;
     assert_eq!((report.received, report.sent), (0, 0));
 
-    let there = Syncato::open(other.file(), key()?)?;
+    let there = Pari::open(other.file(), key()?)?;
     there.sync_with(relay)?;
     there
         .collection::<Task>()
         .update(id, |t| t.secret_field = "two".into())?;
     there.sync_with(relay)?;
     rusqlite::Connection::open(folder.file())?
-        .execute_batch("UPDATE syncato_rows SET data = x'01' WHERE in_group <> zeroblob(16)")?;
+        .execute_batch("UPDATE pari_rows SET data = x'01' WHERE in_group <> zeroblob(16)")?;
     let report = db.sync_with(relay)?;
     assert_eq!((report.received, report.damaged), (1, 0));
     let item = db
@@ -391,7 +391,7 @@ fn files_sync_and_carry_on_where_they_were_and_a_damaged_row_is_repaired() -> Re
             .update(id, |t| t.secret_field = mark.into())?;
         there.sync_with(relay)?;
         rusqlite::Connection::open(folder.file())?.execute_batch(&format!(
-            "UPDATE syncato_rows SET mark = {mark} WHERE in_group <> zeroblob(16)"
+            "UPDATE pari_rows SET mark = {mark} WHERE in_group <> zeroblob(16)"
         ))?;
         assert_eq!(db.sync_with(relay)?.damaged, 0);
         there.sync_with(relay)?;
@@ -408,7 +408,7 @@ fn files_sync_and_carry_on_where_they_were_and_a_damaged_row_is_repaired() -> Re
     db.sync_with(relay)?;
     db.collection::<Task>().update(id, |t| t.count = 9)?;
     rusqlite::Connection::open(folder.file())?
-        .execute_batch("UPDATE syncato_rows SET mark = x'' WHERE in_group <> zeroblob(16)")?;
+        .execute_batch("UPDATE pari_rows SET mark = x'' WHERE in_group <> zeroblob(16)")?;
     db.sync_with(relay)?;
     there.sync_with(relay)?;
     let item = there
@@ -421,8 +421,8 @@ fn files_sync_and_carry_on_where_they_were_and_a_damaged_row_is_repaired() -> Re
     db.collection::<Task>().update(id, |t| t.count = 0)?;
     db.collection().add(&task("three"))?;
     rusqlite::Connection::open(folder.file())?.execute_batch(
-        "UPDATE syncato_rows SET data = 7 WHERE id =
-           (SELECT min(id) FROM syncato_rows WHERE in_group <> zeroblob(16))",
+        "UPDATE pari_rows SET data = 7 WHERE id =
+           (SELECT min(id) FROM pari_rows WHERE in_group <> zeroblob(16))",
     )?;
     let report = db.sync_with(relay)?;
     assert_eq!((report.sent, report.damaged), (1, 1));
@@ -432,7 +432,7 @@ fn files_sync_and_carry_on_where_they_were_and_a_damaged_row_is_repaired() -> Re
 #[test]
 fn a_closed_database_is_one_complete_file_even_with_a_hook() -> Result {
     let folder = Folder::new()?;
-    let db = Syncato::open(folder.file(), key()?)?;
+    let db = Pari::open(folder.file(), key()?)?;
     db.on_change(|db, change| {
         let _ = db.collection::<Task>().get(change.id);
     });
@@ -445,7 +445,7 @@ fn a_closed_database_is_one_complete_file_even_with_a_hook() -> Result {
     let copy = folder.0.join("copy.db");
     std::fs::copy(folder.file(), &copy)?;
     assert_eq!(
-        Syncato::open(copy, key()?)?
+        Pari::open(copy, key()?)?
             .collection::<Task>()
             .query()
             .count()?,
@@ -458,18 +458,18 @@ fn a_closed_database_is_one_complete_file_even_with_a_hook() -> Result {
 #[test]
 fn a_file_with_something_added_to_it_does_not_open() -> Result {
     let folder = Folder::new()?;
-    let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+    let tasks = Pari::open(folder.file(), key()?)?.collection::<Task>();
     tasks.add(&task("one"))?;
     drop(tasks);
     // Statistics from a tool do no harm.
     let conn = rusqlite::Connection::open(folder.file())?;
     conn.execute_batch("ANALYZE;")?;
-    Syncato::open(folder.file(), key()?)?;
+    Pari::open(folder.file(), key()?)?;
     conn.execute_batch(
-        "CREATE TRIGGER t AFTER UPDATE ON syncato_rows WHEN new.data <> old.data
-         BEGIN UPDATE syncato_rows SET data = old.data WHERE id = old.id; END;",
+        "CREATE TRIGGER t AFTER UPDATE ON pari_rows WHEN new.data <> old.data
+         BEGIN UPDATE pari_rows SET data = old.data WHERE id = old.id; END;",
     )?;
-    let opened = Syncato::open(folder.file(), key()?);
+    let opened = Pari::open(folder.file(), key()?);
     assert!(matches!(opened, Err(Error::Damaged)), "{opened:?}");
     Ok(())
 }
@@ -477,13 +477,13 @@ fn a_file_with_something_added_to_it_does_not_open() -> Result {
 #[test]
 fn a_damaged_record_comes_back_from_the_relay() -> Result {
     let folder = Folder::new()?;
-    let relay = &mut syncato::MemoryRelay::new()?;
-    let db = Syncato::open(folder.file(), key()?)?;
+    let relay = &mut pari::MemoryRelay::new()?;
+    let db = Pari::open(folder.file(), key()?)?;
     let tasks = db.collection::<Task>();
     let ids = [tasks.add(&task("one"))?, tasks.add(&task("two"))?];
     db.sync_with(relay)?;
     db.sync_with(relay)?;
-    let damage = "UPDATE syncato_rows SET data = zeroblob(300) WHERE id <> zeroblob(16)";
+    let damage = "UPDATE pari_rows SET data = zeroblob(300) WHERE id <> zeroblob(16)";
     let conn = rusqlite::Connection::open(folder.file())?;
     assert_eq!(conn.execute(damage, [])?, 2);
     assert!(matches!(tasks.query().to_vec(), Err(Error::Damaged)));
@@ -493,7 +493,7 @@ fn a_damaged_record_comes_back_from_the_relay() -> Result {
 
     // Also when the app finds it by its ID.
     for by_edit in [false, true] {
-        let db = Syncato::open(folder.file(), key()?)?;
+        let db = Pari::open(folder.file(), key()?)?;
         let tasks = db.collection::<Task>();
         conn.execute(damage, [])?;
         let found = if by_edit {

@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use syncato::{
+use pari::{
     Answer, ChangeKind, Checkpoint, Collection, Download, Error, Key, MemoryRelay, MemoryStore,
-    Page, Receipt, Row, Store, Syncato, Transport, Upload, record,
+    Page, Pari, Receipt, Row, Store, Transport, Upload, record,
 };
 
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -25,8 +25,8 @@ fn task(title: &str) -> Task {
     }
 }
 
-fn device(key: u8) -> Result<(Syncato, Collection<Task>)> {
-    let db = Syncato::in_memory(Key::from_bytes([key; 32])?)?;
+fn device(key: u8) -> Result<(Pari, Collection<Task>)> {
+    let db = Pari::in_memory(Key::from_bytes([key; 32])?)?;
     let tasks = db.collection();
     Ok((db, tasks))
 }

@@ -3,8 +3,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use syncato::{
-    Answer, Checkpoint, Error, Key, MemoryRelay, Page, Record, Syncato, Transport, Upload, record,
+use pari::{
+    Answer, Checkpoint, Error, Key, MemoryRelay, Page, Pari, Record, Transport, Upload, record,
 };
 
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -44,22 +44,22 @@ fn page(relay: &MemoryRelay, since: u64) -> Result<Page> {
     page.ok_or(Error::Busy)
 }
 
-fn device() -> Result<Syncato> {
-    Syncato::in_memory(Key::from_bytes([1; 32])?)
+fn device() -> Result<Pari> {
+    Pari::in_memory(Key::from_bytes([1; 32])?)
 }
 
-fn titles<T: Record>(db: &Syncato, title: fn(&T) -> &str) -> Result<Vec<String>> {
+fn titles<T: Record>(db: &Pari, title: fn(&T) -> &str) -> Result<Vec<String>> {
     let found = db.collection::<T>().query().to_vec()?;
     let mut found: Vec<_> = found.iter().map(|item| title(item).to_owned()).collect();
     found.sort();
     Ok(found)
 }
 
-fn tasks(db: &Syncato) -> Result<Vec<String>> {
+fn tasks(db: &Pari) -> Result<Vec<String>> {
     titles::<Task>(db, |t| &t.title)
 }
 
-fn photos(db: &Syncato) -> Result<Vec<String>> {
+fn photos(db: &Pari) -> Result<Vec<String>> {
     titles::<Photo>(db, |p| &p.title)
 }
 
@@ -93,7 +93,7 @@ fn one_kind_is_readable_without_the_key_and_the_rest_is_not() -> Result {
     }
 
     // Someone without the key can take part, but only in what is not encrypted.
-    let server = Syncato::in_memory(Key::none())?;
+    let server = Pari::in_memory(Key::none())?;
     let report = server.sync_with(&mut relay.clone())?;
     assert_eq!((report.received, report.damaged), (1, 1));
     assert_eq!(photos(&server)?, ["the beach"]);
@@ -109,7 +109,7 @@ fn one_kind_is_readable_without_the_key_and_the_rest_is_not() -> Result {
 #[test]
 fn unencrypted_records_cannot_stand_in_for_encrypted_ones() -> Result {
     let relay = MemoryRelay::new()?;
-    let attacker = Syncato::in_memory(Key::none())?;
+    let attacker = Pari::in_memory(Key::none())?;
     attacker.collection().add(&task("forged"))?;
     attacker.collection().add(&photo("forged"))?;
     attacker.sync_with(&mut relay.clone())?;
@@ -200,7 +200,7 @@ fn another_choice_for_the_same_records_is_an_error() -> Result {
     assert!(refused(db.collection::<Task>().query().to_vec().map(drop)));
 
     // Without a key both are the same.
-    let db = Syncato::in_memory(Key::none())?;
+    let db = Pari::in_memory(Key::none())?;
     db.collection().add(&task("a"))?;
     assert_eq!(db.collection::<OpenTask>().query().count()?, 1);
     Ok(())
@@ -211,7 +211,7 @@ fn a_mistaken_choice_opens_no_door_and_both_kinds_can_be_copied() -> Result {
     // Whether or not there are tasks, a look with the wrong struct leaves nothing behind.
     for has_tasks in [true, false] {
         let relay = MemoryRelay::new()?;
-        let attacker = Syncato::in_memory(Key::none())?;
+        let attacker = Pari::in_memory(Key::none())?;
         attacker.collection().add(&task("forged"))?;
         attacker.sync_with(&mut relay.clone())?;
         let db = device()?;
@@ -254,11 +254,11 @@ fn files_keep_the_choice_and_open_only_with_it()
     let relay = &mut MemoryRelay::new()?;
     let key = || Key::from_bytes([1; 32]);
     let (none, some) = (folder.join("none.db"), folder.join("some.db"));
-    Syncato::open(&none, Key::none())?
+    Pari::open(&none, Key::none())?
         .collection()
         .add(&task("a visible task"))?;
-    let early = Syncato::open(&some, key()?)?;
-    let db = Syncato::open(&some, key()?)?;
+    let early = Pari::open(&some, key()?)?;
+    let db = Pari::open(&some, key()?)?;
     db.collection().add(&task("a secret"))?;
     db.collection().add(&photo("a beach"))?;
     // Another program that opened the file before that knows about the photos too.
@@ -278,18 +278,15 @@ fn files_keep_the_choice_and_open_only_with_it()
     };
     assert!(shows(&none, "a visible task")?);
     assert!(shows(&some, "a beach")? && !shows(&some, "a secret")?);
-    assert!(matches!(Syncato::open(&none, key()?), Err(Error::WrongKey)));
+    assert!(matches!(Pari::open(&none, key()?), Err(Error::WrongKey)));
     assert!(matches!(
-        Syncato::open(&some, Key::none()),
+        Pari::open(&some, Key::none()),
         Err(Error::WrongKey)
     ));
 
     // A program that only shows photos, while another one syncs, gets to see them.
     let (window, syncs) = (folder.join("both.db"), folder.join("both.db"));
-    let (window, syncs) = (
-        Syncato::open(window, key()?)?,
-        Syncato::open(syncs, key()?)?,
-    );
+    let (window, syncs) = (Pari::open(window, key()?)?, Pari::open(syncs, key()?)?);
     syncs.sync_with(relay)?;
     assert_eq!(photos(&window)?, [""; 0]);
     syncs.sync_with(relay)?;
@@ -297,7 +294,7 @@ fn files_keep_the_choice_and_open_only_with_it()
     drop((window, syncs));
 
     // It syncs even if this run of the app has not used the photos yet.
-    let db = Syncato::open(&some, key()?)?;
+    let db = Pari::open(&some, key()?)?;
     let report = db.sync_with(&mut MemoryRelay::new()?)?;
     assert_eq!((report.sent, report.damaged), (3, 0));
     drop(db);
@@ -308,7 +305,7 @@ fn files_keep_the_choice_and_open_only_with_it()
     let at = bytes.windows(text.len()).position(|part| part == text);
     bytes[at.ok_or("the task is not there")?] = b'b';
     std::fs::write(&none, bytes)?;
-    let db = Syncato::open(&none, Key::none())?;
+    let db = Pari::open(&none, Key::none())?;
     assert!(matches!(tasks(&db), Err(Error::Damaged)));
     drop(db);
     std::fs::remove_dir_all(folder)?;

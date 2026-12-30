@@ -64,7 +64,7 @@ const MAX_NOTE: usize = 1024;
 const MAX_GUEST_MESSAGE: usize = 4096;
 
 /// A relay that keeps its records in one file and serves devices over the network. The program
-/// `syncato-relay` is made of it.
+/// `pari-relay` is made of it.
 ///
 /// Every device belongs to a space and sees only the records in it. Clones are the same relay.
 #[derive(Clone)]
@@ -158,7 +158,7 @@ impl RelayServer {
     /// Lets a new device in and returns the [`Link`] for it, which the relay does not keep.
     ///
     /// The first device of a space creates it, and can add others with
-    /// [`Syncato::invite`](crate::Syncato::invite). `address` is where devices reach the relay, such as
+    /// [`Pari::invite`](crate::Pari::invite). `address` is where devices reach the relay, such as
     /// `home.example.net:7700`. It works while the relay is serving, also from another program.
     pub fn add_device(
         &self,

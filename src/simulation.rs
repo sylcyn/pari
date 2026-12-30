@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::db::{ABOUT, Collection, Syncato};
+use crate::db::{ABOUT, Collection, Pari};
 use crate::error::Error;
 use crate::id::{Id, TEST_CLOCK};
 use crate::key::Key;
@@ -74,14 +74,14 @@ type Screen = Arc<Mutex<BTreeMap<Id, Task>>>;
 struct Device {
     key: Key,
     disk: Disk,
-    db: Syncato,
+    db: Pari,
     screen: Screen,
     skew: u64,
 }
 
 impl Device {
     fn start(key: &Key, disk: Disk, skew: u64) -> Result<Self, Error> {
-        let db = Syncato::with_store(disk.clone(), key.clone())?;
+        let db = Pari::with_store(disk.clone(), key.clone())?;
         let screen = Screen::default();
         for item in db.collection::<Task>().query().to_vec()? {
             lock(&screen).insert(item.id(), item.into_inner());
@@ -395,7 +395,7 @@ fn sync(device: &Device, relay: &impl TestRelay, delivered: &mut Delivered) -> R
 
 /// Merges `state` into a file, as if it had been edited there.
 fn restore(
-    db: &Syncato,
+    db: &Pari,
     rows: &mut dyn crate::store::Rows,
     row: &RowId,
     state: &State,
@@ -538,7 +538,7 @@ impl<F: FnOnce() -> Result<(), Error>> Transport for Slow<F> {
 fn a_late_answer_from_before_a_restore_does_not_count() -> Result<(), Error> {
     let relay = MemoryRelay::new()?;
     let key = Key::from_bytes([1; 32])?;
-    let (db, other) = (Syncato::in_memory(key.clone())?, Syncato::in_memory(key)?);
+    let (db, other) = (Pari::in_memory(key.clone())?, Pari::in_memory(key)?);
     let task = |title: &str| Task {
         title: title.into(),
         done: false,
@@ -620,7 +620,7 @@ crate::record! {
 fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
     let relay = &mut MemoryRelay::new()?;
     let key = Key::from_bytes([1; 32])?;
-    let (from, to) = (Syncato::in_memory(key.clone())?, Syncato::in_memory(key)?);
+    let (from, to) = (Pari::in_memory(key.clone())?, Pari::in_memory(key)?);
     let title = "a".to_owned();
     from.collection().add(&Photo {
         title: title.clone(),
@@ -687,10 +687,7 @@ fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
 #[test]
 fn an_unknown_record_does_not_stop_a_program_without_a_key() -> Result<(), Error> {
     let relay = &mut MemoryRelay::new()?;
-    let (from, to) = (
-        Syncato::in_memory(Key::none())?,
-        Syncato::in_memory(Key::none())?,
-    );
+    let (from, to) = (Pari::in_memory(Key::none())?, Pari::in_memory(Key::none())?);
     let row = [8; 16];
     let data = crate::key::Secrets::new(&Key::none()).seal(&row, &[99, 1])?;
     let replaces = 0;

@@ -1,9 +1,9 @@
 //! Encrypted records that work offline, built to sync between one person's devices.
 //!
-//! Start with [`Syncato`]:
+//! Start with [`Pari`]:
 //!
 //! ```
-//! use syncato::{Key, Syncato, record};
+//! use pari::{Key, Pari, record};
 //!
 //! record! {
 //!     pub struct Task in "tasks" {
@@ -13,8 +13,8 @@
 //!     }
 //! }
 //!
-//! # fn main() -> Result<(), syncato::Error> {
-//! let db = Syncato::in_memory(Key::generate()?)?;
+//! # fn main() -> Result<(), pari::Error> {
+//! let db = Pari::in_memory(Key::generate()?)?;
 //! let tasks = db.collection::<Task>();
 //!
 //! let id = tasks.add(&Task { title: "Buy milk".into(), done: false, due: None })?;
@@ -52,7 +52,7 @@ mod value;
 #[cfg(feature = "relay")]
 mod wire;
 
-pub use db::{Change, ChangeKind, Collection, Item, Syncato};
+pub use db::{Change, ChangeKind, Collection, Item, Pari};
 #[cfg(feature = "relay")]
 pub use devices::{Device, Invite, JoinRequest, Joining, RecoveryCode};
 pub use error::Error;

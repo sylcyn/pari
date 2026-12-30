@@ -21,7 +21,7 @@ pub enum Value {
     Bytes(Vec<u8>),
     /// A list of texts, such as tags. It is replaced as a whole.
     List(Vec<String>),
-    /// A kind that only a newer version of Syncato knows. It is kept as it is.
+    /// A kind that only a newer version of Pari knows. It is kept as it is.
     Unknown(Unknown),
 }
 
@@ -44,7 +44,7 @@ impl Unknown {
 /// Implement it to use your own types:
 ///
 /// ```
-/// use syncato::{Field, Value};
+/// use pari::{Field, Value};
 ///
 /// #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 /// enum Priority { Low, High }

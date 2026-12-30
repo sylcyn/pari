@@ -11,7 +11,7 @@ use crate::id::now_ms;
 use crate::sync::{Answer, Checkpoint, Page, Receipt, Transport, Upload};
 use crate::wire::{self, List, Order, Reply};
 
-const PREFIX: &str = "syncato1";
+const PREFIX: &str = "pari1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The relay hangs up after 60 seconds without a request, so an older connection is not used again.
 const MAX_IDLE: Duration = Duration::from_secs(30);
@@ -22,7 +22,7 @@ pub const MAX_UPLOAD: usize = MAX_MESSAGE - 2 * 1024 * 1024;
 /// Lets one device reach one relay. Make one with [`RelayServer::add_device`](crate::RelayServer).
 ///
 /// Whoever has it can read and replace what the device's space on the relay contains, though not
-/// understand it without the [`Key`](crate::Key). [`Syncato::connect`](crate::Syncato::connect) keeps it
+/// understand it without the [`Key`](crate::Key). [`Pari::connect`](crate::Pari::connect) keeps it
 /// inside the encrypted file.
 pub struct Link(Zeroizing<String>);
 

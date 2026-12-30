@@ -1,10 +1,10 @@
-# Syncato
+# Pari
 
-Syncato keeps an application's records in an encrypted file that works offline, and syncs them between
+Pari keeps an application's records in an encrypted file that works offline, and syncs them between
 one person's devices through a relay that they run. It is not for sharing records between people.
 
-This file is for agents. The first part is about helping a developer use Syncato in their application.
-The last part is about changing Syncato itself. The [README](README.md) explains every feature, so read
+This file is for agents. The first part is about helping a developer use Pari in their application.
+The last part is about changing Pari itself. The [README](README.md) explains every feature, so read
 the section you need instead of guessing an API.
 
 ## Help the developer learn
@@ -37,7 +37,7 @@ Explain the choice, recommend one and ask. Do not decide these silently:
 
 | To | Use |
 | --- | --- |
-| Keep records in one file | `Syncato::open` and `record!`. Start here. |
+| Keep records in one file | `Pari::open` and `record!`. Start here. |
 | Show a list | [`query`](README.md#use) |
 | Edit in a form that stays open | [`get` and `save`](README.md#edit-a-record-that-stays-open) |
 | Refresh the screen after a sync | [`on_change`](README.md#react-to-changes) |
@@ -69,8 +69,8 @@ Explain the choice, recommend one and ask. Do not decide these silently:
   that draws the app.
 - Do not call the database inside the closure of `update` or wait there for another thread, and use the `db`
   that a hook is given.
-- Open each file once and clone `Syncato` to share it.
-- Do not claim more than Syncato does. A lost device keeps what it already had, and a relay can hold
+- Open each file once and clone `Pari` to share it.
+- Do not claim more than Pari does. A lost device keeps what it already had, and a relay can hold
   records back.
 
 ## Test it
@@ -82,7 +82,7 @@ Test the application's own code against a database in memory. Two of them with t
 #[test]
 fn a_task_reaches_the_other_device() -> Result<(), Error> {
     let key = Key::generate()?;
-    let (phone, laptop) = (Syncato::in_memory(key.clone())?, Syncato::in_memory(key)?);
+    let (phone, laptop) = (Pari::in_memory(key.clone())?, Pari::in_memory(key)?);
     let mut relay = MemoryRelay::new()?;
     add_task(&phone, "Buy milk")?;
 
@@ -93,7 +93,7 @@ fn a_task_reaches_the_other_device() -> Result<(), Error> {
 }
 ```
 
-## Change Syncato itself
+## Change Pari itself
 
 - Do not change how records are stored, encrypted, merged or sent without asking the maintainer.
   Existing files and relays would stop working.

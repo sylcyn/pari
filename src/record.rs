@@ -30,7 +30,7 @@ pub trait Record: Sized {
 /// Declares a struct and lets it be saved in a [`Collection`](crate::Collection).
 ///
 /// ```
-/// syncato::record! {
+/// pari::record! {
 ///     /// Something to do.
 ///     #[derive(Clone, Debug)]
 ///     pub struct Task in "tasks" {
@@ -50,7 +50,7 @@ pub trait Record: Sized {
 /// Write `unencrypted` before the name to leave out the encryption of one kind of record:
 ///
 /// ```
-/// syncato::record! {
+/// pari::record! {
 ///     pub struct Photo in unencrypted "photos" { pub title: String }
 /// }
 /// ```
@@ -70,10 +70,10 @@ pub trait Record: Sized {
 /// Queries are checked when you build, so a misspelt field is an error:
 ///
 /// ```compile_fail,E0609
-/// # use syncato::{Error, Key, Syncato};
-/// # syncato::record! { pub struct Task in "tasks" { pub done: bool } }
+/// # use pari::{Error, Key, Pari};
+/// # pari::record! { pub struct Task in "tasks" { pub done: bool } }
 /// # fn main() -> Result<(), Error> {
-/// # let db = Syncato::in_memory(Key::generate()?)?;
+/// # let db = Pari::in_memory(Key::generate()?)?;
 /// db.collection::<Task>().query().filter(|t| t.dnoe).to_vec()?;
 /// # Ok(())
 /// # }

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use syncato::{Key, Syncato, record};
+use pari::{Key, Pari, record};
 
 record! {
     /// Something to do.
@@ -16,7 +16,7 @@ record! {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let db = Syncato::open("todo.db", example_key(Path::new("todo.key"))?)?;
+    let db = Pari::open("todo.db", example_key(Path::new("todo.key"))?)?;
     let tasks = db.collection::<Task>();
     db.on_change(|_, change| println!("{:?}: {}", change.kind, change.id));
 

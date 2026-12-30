@@ -7,8 +7,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use syncato::{
-    Answer, Checkpoint, Collection, Error, Key, Relay, RelayServer, Rights, Syncato, Transport,
+use pari::{
+    Answer, Checkpoint, Collection, Error, Key, Pari, Relay, RelayServer, Rights, Transport,
     Upload, record,
 };
 
@@ -32,8 +32,8 @@ fn task(title: &str) -> Task {
     }
 }
 
-fn device() -> Result<(Syncato, Collection<Task>)> {
-    let db = Syncato::in_memory(Key::from_bytes([1; 32])?)?;
+fn device() -> Result<(Pari, Collection<Task>)> {
+    let db = Pari::in_memory(Key::from_bytes([1; 32])?)?;
     let tasks = db.collection();
     Ok((db, tasks))
 }
@@ -160,7 +160,7 @@ fn a_link_works_only_with_its_relay_and_never_prints() -> Result {
     let (_, other_at) = serve(&folder.file("two.db"))?;
     let link = server.add_device("todo", "phone", &at.to_string(), Rights::Manage)?;
     let text = link.as_str();
-    let secret = &text[9..137];
+    let secret = &text[6..134];
     let relay = Relay::new(&format!(" {text}\n"))?;
     for shown in [
         format!("{link:?}"),
@@ -185,10 +185,10 @@ fn a_link_works_only_with_its_relay_and_never_prints() -> Result {
 
     for bad in [
         "",
-        "syncato1",
+        "pari1",
         &text[1..],
         &text[..100],
-        &text.replace("syncato1", "syncato2"),
+        &text.replace("pari1", "pari2"),
         &format!("{text}0"),
         &format!("{text}:x"),
         &text.replace(secret, &secret[1..]),
@@ -238,8 +238,8 @@ fn a_link_works_only_with_its_relay_and_never_prints() -> Result {
         .map(|at| u8::from_str_radix(&secret[at..at + 2], 16))
         .collect::<std::result::Result<_, _>>()?;
     assert!(!kept.windows(32).any(|part| part == secret));
-    let result = Syncato::open(folder.file("one.db"), Key::generate()?);
-    assert!(matches!(result, Err(Error::NotSyncato)), "{result:?}");
+    let result = Pari::open(folder.file("one.db"), Key::generate()?);
+    assert!(matches!(result, Err(Error::NotPari)), "{result:?}");
     Ok(())
 }
 
@@ -278,7 +278,7 @@ fn strangers_get_nothing_and_cannot_hold_up_devices() -> Result {
     let mut answer = [0; 34];
     curious.read_exact(&mut answer)?;
     let link = server.add_device("other", "phone", &at.to_string(), Rights::Manage)?;
-    let public = link.as_str().get(9..73).ok_or("no key")?;
+    let public = link.as_str().get(6..70).ok_or("no key")?;
     let public = (0..64)
         .step_by(2)
         .map(|at| u8::from_str_radix(&public[at..at + 2], 16));
@@ -403,7 +403,7 @@ struct Program(Child, SocketAddr);
 
 impl Program {
     fn start(file: &Path, listen: &str) -> Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_syncato-relay"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pari-relay"))
             .args([
                 "serve".as_ref(),
                 file.as_os_str(),
@@ -432,7 +432,7 @@ impl Drop for Program {
 }
 
 fn command(args: &[&str]) -> Result<(bool, String)> {
-    let output = Command::new(env!("CARGO_BIN_EXE_syncato-relay"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pari-relay"))
         .args(args)
         .output()?;
     let text = [output.stdout, output.stderr].concat();
@@ -465,7 +465,7 @@ fn the_program_serves_adds_and_removes_and_survives_being_killed() -> Result {
     let (added, shown) = add(&at)?;
     assert!(added, "{shown}");
     let text = std::fs::read_to_string(&link)?;
-    assert!(!shown.contains(&text[9..17]), "{shown}");
+    assert!(!shown.contains(&text[6..14]), "{shown}");
     assert!(!add(&at)?.0, "the name is taken");
     let used = command(&[
         "add",

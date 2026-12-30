@@ -20,7 +20,7 @@ pub enum Error {
     /// [`record!`](crate::record!). Or a device with a key and one without tried to share records.
     EncryptionChanged,
     /// The file belongs to another program, or has another purpose. Its contents were not changed.
-    NotSyncato,
+    NotPari,
     /// The data was saved in a format that this version does not know.
     UnknownFormat,
     /// A stored field does not fit the type in the struct.
@@ -94,7 +94,7 @@ impl fmt::Display for Error {
             Self::EncryptionChanged => {
                 f.write_str("these records were saved with another choice of encryption")
             }
-            Self::NotSyncato => f.write_str("the file belongs to another program"),
+            Self::NotPari => f.write_str("the file belongs to another program"),
             Self::UnknownFormat => {
                 f.write_str("the data is in a format this version does not know")
             }

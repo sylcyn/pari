@@ -1,11 +1,11 @@
 [package]
-name = "syncato"
+name = "pari"
 description = "Encrypted, offline-first records for Rust applications, built to sync between one person's devices."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/sylcyn/syncato"
+repository = "https://github.com/sylcyn/pari"
 readme = "README.md"
 keywords = ["sync", "offline-first", "local-first", "encryption", "sqlite"]
 categories = ["database", "cryptography", "network-programming"]
@@ -16,9 +16,9 @@ all-features = true
 
 [features]
 default = ["sqlite"]
-# `Syncato::open` and `SqliteStore`.
+# `Pari::open` and `SqliteStore`.
 sqlite = ["dep:rusqlite"]
-# `Relay`, `RelayServer` and the program `syncato-relay`.
+# `Relay`, `RelayServer` and the program `pari-relay`.
 relay = ["sqlite", "dep:snow", "rusqlite/fallible_uint"]
 
 [dependencies]
@@ -33,7 +33,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 
 [[bin]]
-name = "syncato-relay"
+name = "pari-relay"
 required-features = ["relay"]
 
 [[example]]

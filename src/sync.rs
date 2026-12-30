@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::db::{ABOUT, Change, ChangeKind, Place, Syncato};
+use crate::db::{ABOUT, Change, ChangeKind, Pari, Place};
 use crate::error::Error;
 use crate::key::random;
 use crate::record::State;
@@ -195,7 +195,7 @@ impl Mark {
     }
 }
 
-impl Syncato {
+impl Pari {
     /// Exchanges changes with the relay that `transport` reaches, so that this device and the relay
     /// have the same records.
     ///

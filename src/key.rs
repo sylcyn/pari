@@ -78,8 +78,8 @@ impl Secrets {
         // Another way of sealing needs other names here, so that no version misreads another's data.
         let derive = |purpose| Zeroizing::new(blake3::derive_key(purpose, key.as_bytes()));
         Self {
-            seal: key.is_some().then(|| derive("syncato.v1.seal")),
-            name: derive("syncato.v1.name"),
+            seal: key.is_some().then(|| derive("pari.v1.seal")),
+            name: derive("pari.v1.name"),
         }
     }
 

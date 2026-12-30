@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use crate::channel::{Pairing, PublicKey, SecretKey, broken, new_keys, public_key};
-use crate::db::Syncato;
+use crate::db::Pari;
 use crate::error::Error;
 use crate::key::{Key, Secrets, random};
 use crate::relay::{Link, Parts, Relay, is_address, key_at, read_keys, write_keys};
@@ -18,7 +18,7 @@ use crate::sync::SyncReport;
 use crate::value::Reader;
 use crate::wire::Order;
 
-const PREFIX: &str = "syncato-join1";
+const PREFIX: &str = "pari-join1";
 /// Between two questions to the relay.
 const PAUSE: Duration = Duration::from_millis(500);
 
@@ -33,7 +33,7 @@ pub struct Device {
 }
 
 /// These need the feature `relay`.
-impl Syncato {
+impl Pari {
     /// Keeps the text of a [`Link`] in the file, for this and all later runs of the app.
     ///
     /// Only the first device needs it. Add the others with [`Self::invite`], which also gives them the
@@ -237,7 +237,7 @@ impl Syncato {
 
 /// The key with which a new device calls the relay before it has one of its own.
 fn login(secret: &[u8; 32]) -> SecretKey {
-    Zeroizing::new(blake3::derive_key("syncato.v1.pairing login", secret))
+    Zeroizing::new(blake3::derive_key("pari.v1.pairing login", secret))
 }
 
 /// The relay forgets a code that can no longer be used.
@@ -278,9 +278,9 @@ fn wait<T>(
     }
 }
 
-/// A place for one new device. Get it from [`Syncato::invite`].
+/// A place for one new device. Get it from [`Pari::invite`].
 pub struct Invite {
-    db: Syncato,
+    db: Pari,
     code: Zeroizing<String>,
     relay: Relay,
     own: SecretKey,
@@ -289,7 +289,7 @@ pub struct Invite {
 }
 
 impl Invite {
-    /// The text for [`Syncato::join`], about 220 characters. Show it as a QR code, for example.
+    /// The text for [`Pari::join`], about 220 characters. Show it as a QR code, for example.
     ///
     /// It does not contain the key. Someone who photographs it can ask to join in the new device's place,
     /// but shows another [number](JoinRequest::number).
@@ -366,7 +366,7 @@ impl JoinRequest {
     /// Lets the device in and gives it the key.
     ///
     /// If another one has its name, the result is [`Error::NameTaken`]. You can then
-    /// [remove](Syncato::remove_device) that one and call this again.
+    /// [remove](Pari::remove_device) that one and call this again.
     pub fn approve(&mut self) -> Result<(), Error> {
         let order = Order::Admit {
             guest: self.guest,
@@ -383,9 +383,9 @@ impl JoinRequest {
     }
 }
 
-/// This device while it waits to be let in. Get it from [`Syncato::join`].
+/// This device while it waits to be let in. Get it from [`Pari::join`].
 pub struct Joining {
-    db: Syncato,
+    db: Pari,
     relay: Relay,
     pairing: Pairing,
     link: Link,
@@ -403,7 +403,7 @@ impl Joining {
     /// Waits until the other device has let this one in, at most for the time `up_to`. Returns false if
     /// it has not yet, so call it again or stop. If it said no, the result is [`Error::Expired`].
     ///
-    /// Once this returns true, call [`Syncato::sync`].
+    /// Once this returns true, call [`Pari::sync`].
     pub fn wait(&mut self, up_to: Duration) -> Result<bool, Error> {
         if self.done {
             return Ok(true);
@@ -472,17 +472,17 @@ impl RecoveryCode {
     fn checked(&self) -> Zeroizing<[u8; 18]> {
         let mut all = Zeroizing::new([0; 18]);
         all[..16].copy_from_slice(&*self.0);
-        let check = blake3::derive_key("syncato.v1.recovery check", &*self.0);
+        let check = blake3::derive_key("pari.v1.recovery check", &*self.0);
         (all[16], all[17]) = (check[0], check[1] & 0xf0);
         all
     }
 
     fn login(&self) -> SecretKey {
-        Zeroizing::new(blake3::derive_key("syncato.v1.recovery login", &*self.0))
+        Zeroizing::new(blake3::derive_key("pari.v1.recovery login", &*self.0))
     }
 
     fn secrets(&self) -> Result<Secrets, Error> {
-        let key = blake3::derive_key("syncato.v1.recovery seal", &*self.0);
+        let key = blake3::derive_key("pari.v1.recovery seal", &*self.0);
         Ok(Secrets::new(&Key::from_bytes(key)?))
     }
 
@@ -594,11 +594,11 @@ mod tests {
 
     crate::record! { struct Note in "notes" { text: String } }
 
-    fn serve(space: &str) -> Result<(Syncato, String), Error> {
+    fn serve(space: &str) -> Result<(Pari, String), Error> {
         let server = crate::RelayServer::in_memory()?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(Error::relay)?;
         let at = listener.local_addr().map_err(Error::relay)?.to_string();
-        let db = Syncato::in_memory(Key::generate()?)?;
+        let db = Pari::in_memory(Key::generate()?)?;
         let link = |name| server.add_device(space, name, &at, crate::Rights::Manage);
         db.connect(link("phone")?.as_str())?;
         let lost = link("lost")?.as_str().to_owned();
@@ -704,7 +704,7 @@ mod tests {
     fn the_key_that_opens_a_file_is_never_shared() -> Result<(), Error> {
         let own = Key::generate()?;
         let (host, link) = serve("todo")?;
-        let phone = Syncato::in_memory(own.clone())?;
+        let phone = Pari::in_memory(own.clone())?;
         phone.collection().add(&Note { text: "a".into() })?;
         phone.connect(&link)?;
         let shared = phone.key()?;

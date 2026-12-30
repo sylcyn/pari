@@ -22,7 +22,7 @@ pub type SecretKey = Zeroizing<[u8; 32]>;
 
 const PROTOCOL: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 /// Another version of the messages needs another name here. The two sides then refuse each other.
-const NAME: &[u8] = b"syncato relay 1";
+const NAME: &[u8] = b"pari relay 1";
 /// The most that Noise allows, including what the encryption adds.
 const FRAME: usize = 65_535;
 const TAG: usize = 16;
@@ -69,7 +69,7 @@ fn builder<'a>() -> Result<Builder<'a>, Error> {
 }
 
 const PAIRING: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
-const PAIRING_NAME: &[u8] = b"syncato pairing 1";
+const PAIRING_NAME: &[u8] = b"pari pairing 1";
 
 /// One request and one answer between a new device and the one that made the code.
 ///

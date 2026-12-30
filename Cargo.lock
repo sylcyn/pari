@@ -433,6 +433,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pari"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "getrandom 0.4.4",
+ "rusqlite",
+ "snow",
+ "zeroize",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -702,18 +714,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "syncato"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "chacha20poly1305",
- "getrandom 0.4.4",
- "rusqlite",
- "snow",
- "zeroize",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
-use syncato::{Key, RelayServer, Syncato, record};
+use pari::{Key, Pari, RelayServer, record};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -15,10 +15,8 @@ pub struct Folder(PathBuf);
 impl Folder {
     pub fn new() -> Result<Self> {
         let name = format!(
-            "syncato-relay-{}",
-            Syncato::in_memory(Key::none())?
-                .collection()
-                .add(&Name {})?
+            "pari-relay-{}",
+            Pari::in_memory(Key::none())?.collection().add(&Name {})?
         );
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         std::fs::create_dir(&path)?;

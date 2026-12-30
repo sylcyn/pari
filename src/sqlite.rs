@@ -21,17 +21,17 @@ const RECORDS: Kind = Kind {
     application_id: 0x5379_6e63,
     format: 5,
     schema: "
-CREATE TABLE syncato_rows (
+CREATE TABLE pari_rows (
     id BLOB NOT NULL PRIMARY KEY,
     in_group BLOB NOT NULL,
     mark BLOB NOT NULL,
     data BLOB NOT NULL
 );
-CREATE INDEX syncato_groups ON syncato_rows (in_group, mark);",
+CREATE INDEX pari_groups ON pari_rows (in_group, mark);",
 };
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Keeps rows in an SQLite file. [`Syncato::open`](crate::Syncato::open) uses it.
+/// Keeps rows in an SQLite file. [`Pari::open`](crate::Pari::open) uses it.
 #[derive(Debug)]
 pub struct SqliteStore(Connection);
 
@@ -109,7 +109,7 @@ fn is_new(conn: &Connection, kind: &Kind) -> Result<bool, Error> {
         {
             Ok(true)
         }
-        _ => Err(Error::NotSyncato),
+        _ => Err(Error::NotPari),
     }
 }
 
@@ -158,7 +158,7 @@ fn configure(conn: &Connection) -> Result<(), Error> {
 impl From<rusqlite::Error> for Error {
     fn from(cause: rusqlite::Error) -> Self {
         match cause.sqlite_error_code() {
-            Some(ErrorCode::NotADatabase) => Self::NotSyncato,
+            Some(ErrorCode::NotADatabase) => Self::NotPari,
             Some(ErrorCode::DatabaseCorrupt) => Self::Damaged,
             _ => Self::store(cause),
         }
@@ -198,12 +198,12 @@ impl SqliteRows<'_> {
 
 impl Rows for SqliteRows<'_> {
     fn is_empty(&mut self) -> Result<bool, Error> {
-        let sql = "SELECT NOT EXISTS (SELECT 1 FROM syncato_rows)";
+        let sql = "SELECT NOT EXISTS (SELECT 1 FROM pari_rows)";
         Ok(self.0.query_row(sql, [], |row| row.get(0))?)
     }
 
     fn get(&mut self, id: &RowId) -> Result<Option<Row>, Error> {
-        let sql = "SELECT data, mark FROM syncato_rows WHERE id = ?1";
+        let sql = "SELECT data, mark FROM pari_rows WHERE id = ?1";
         let row = self.0.query_row(sql, [id], |row| {
             let bytes = |at| -> rusqlite::Result<_> {
                 Ok(row.get_ref(at)?.as_blob().unwrap_or_default().to_vec())
@@ -218,7 +218,7 @@ impl Rows for SqliteRows<'_> {
 
     fn put(&mut self, id: &RowId, group: &RowId, row: Row) -> Result<(), Error> {
         self.0.execute(
-            "INSERT INTO syncato_rows (id, in_group, mark, data) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO pari_rows (id, in_group, mark, data) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (id) DO UPDATE SET mark = excluded.mark, data = excluded.data",
             params![id, group, row.mark, row.data],
         )?;
@@ -226,17 +226,17 @@ impl Rows for SqliteRows<'_> {
     }
 
     fn remove(&mut self, id: &RowId) -> Result<(), Error> {
-        let sql = "DELETE FROM syncato_rows WHERE id = ?1";
+        let sql = "DELETE FROM pari_rows WHERE id = ?1";
         self.0.execute(sql, [id])?;
         Ok(())
     }
 
     fn data(&mut self, group: &RowId, each: Each<'_>) -> Result<(), Error> {
-        let sql = "SELECT id, data FROM syncato_rows WHERE in_group = ?1";
+        let sql = "SELECT id, data FROM pari_rows WHERE in_group = ?1";
         self.each(sql, [group], each)
     }
 
     fn marks(&mut self, each: Each<'_>) -> Result<(), Error> {
-        self.each("SELECT id, mark FROM syncato_rows", [], each)
+        self.each("SELECT id, mark FROM pari_rows", [], each)
     }
 }

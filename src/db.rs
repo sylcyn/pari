@@ -20,7 +20,7 @@ use crate::value::{Reader, Value, write_bytes, write_len};
 /// Holds [`About`].
 pub const ABOUT: RowId = [0; 16];
 
-/// What happened to a record. See [`Syncato::on_change`].
+/// What happened to a record. See [`Pari::on_change`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Change {
@@ -30,7 +30,7 @@ pub struct Change {
     pub collection: String,
     /// What happened.
     pub kind: ChangeKind,
-    /// Whether it came from another device, through [`Syncato::sync_with`].
+    /// Whether it came from another device, through [`Pari::sync_with`].
     pub from_sync: bool,
 }
 
@@ -55,7 +55,7 @@ const INTACT: u8 = 0;
 const DAMAGED: u8 = 1;
 const REPAIRED: u8 = 2;
 
-type Hook = Arc<dyn Fn(&Syncato, &Change) + Send + Sync>;
+type Hook = Arc<dyn Fn(&Pari, &Change) + Send + Sync>;
 
 /// Lets one thread at a time use something. The standard mutex could hang if the same thread came back
 /// for it, so that is an error instead.
@@ -111,20 +111,20 @@ struct Current {
 
 struct Inner {
     store: Gate<Box<dyn Store>>,
-    /// The connection that [`Syncato::sync`] uses, and the link that it was made from.
+    /// The connection that [`Pari::sync`] uses, and the link that it was made from.
     #[cfg(feature = "relay")]
     relay: Gate<Option<(Zeroizing<String>, crate::Relay)>>,
     hooks: Mutex<Vec<Hook>>,
     /// Made from the key that opens this file. Only [`About`] needs it.
     own: Secrets,
-    /// Only changes while the store is in use, see [`Syncato::refresh`].
+    /// Only changes while the store is in use, see [`Pari::refresh`].
     current: Mutex<Current>,
     /// For the records in [`Current::unencrypted`]. Their rows have names that no encrypted record can
     /// have, so neither can ever stand in for the other.
     no_secrets: Arc<Secrets>,
     /// Those that the app has asked for. The next sync adds them.
     wanted: Mutex<BTreeSet<&'static str>>,
-    /// Whether the app has come across a damaged record, see [`Syncato::repair`].
+    /// Whether the app has come across a damaged record, see [`Pari::repair`].
     repair: AtomicU8,
     device: [u8; 16],
 }
@@ -134,9 +134,9 @@ struct Inner {
 /// Cloning it is cheap and gives another handle to the same database. Use it from any thread. Calls
 /// wait for the disk, so make them outside the thread that draws your interface if that matters.
 #[derive(Clone)]
-pub struct Syncato(Arc<Inner>);
+pub struct Pari(Arc<Inner>);
 
-impl Syncato {
+impl Pari {
     /// Opens the database at `path`, or creates it and any missing folders.
     ///
     /// When a call that changes something returns `Ok`, the change is on disk.
@@ -681,9 +681,9 @@ impl About {
     }
 }
 
-impl fmt::Debug for Syncato {
+impl fmt::Debug for Pari {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Syncato").finish_non_exhaustive()
+        f.debug_struct("Pari").finish_non_exhaustive()
     }
 }
 
@@ -692,9 +692,9 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The records of one kind. Get it from [`Syncato::collection`].
+/// The records of one kind. Get it from [`Pari::collection`].
 pub struct Collection<T> {
-    db: Syncato,
+    db: Pari,
     kind: PhantomData<fn() -> T>,
 }
 

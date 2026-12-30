@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use syncato::{ChangeKind, Error, Id, Key, Record, Stored, Syncato, Value, record};
+use pari::{ChangeKind, Error, Id, Key, Pari, Record, Stored, Value, record};
 
 type Result<T = ()> = std::result::Result<T, Error>;
 
@@ -32,8 +32,8 @@ fn task(title: &str) -> Task {
     }
 }
 
-fn db() -> Result<Syncato> {
-    Syncato::in_memory(Key::generate()?)
+fn db() -> Result<Pari> {
+    Pari::in_memory(Key::generate()?)
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn queries_filter_then_sort_then_skip_then_take() -> Result {
         done: true,
         ..task("done")
     })?;
-    let titles = |query: syncato::Query<'_, Task>| -> Result<String> {
+    let titles = |query: pari::Query<'_, Task>| -> Result<String> {
         Ok(query.to_vec()?.iter().map(|t| t.title.as_str()).collect())
     };
     let lowest = 1; // A filter can borrow from the caller.
@@ -120,7 +120,7 @@ fn queries_filter_then_sort_then_skip_then_take() -> Result {
         open()
             .order_by_desc(|t| t.priority)
             .then_by(|t| t.due)
-            .then_by_desc(syncato::Item::id)
+            .then_by_desc(pari::Item::id)
     };
     assert_eq!(titles(sorted())?, "bcda");
     assert_eq!(titles(sorted().take(2).skip(1))?, "cd");
@@ -252,7 +252,7 @@ fn using_the_database_inside_an_edit_is_an_error_and_a_panic_changes_nothing() -
 }
 
 mod newer {
-    syncato::record! {
+    pari::record! {
         pub struct Task in "tasks" { pub title: String, pub colour: String, pub starred: bool }
     }
 }
@@ -277,8 +277,8 @@ fn versions_of_an_app_can_share_records() -> Result {
 }
 
 mod changed {
-    syncato::record! { pub struct Task in "tasks" { pub title: i64 } }
-    syncato::record! { pub struct Note in "notes" { pub title: String } }
+    pari::record! { pub struct Task in "tasks" { pub title: i64 } }
+    pari::record! { pub struct Note in "notes" { pub title: String } }
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn a_changed_type_is_an_error_and_collections_are_separate() -> Result {
 fn a_record_that_is_too_large_is_refused_and_the_old_one_stays() -> Result {
     let tasks = db()?.collection::<Task>();
     let id = tasks.add(&task("Buy milk"))?;
-    let long = "x".repeat(syncato::MAX_RECORD_BYTES);
+    let long = "x".repeat(pari::MAX_RECORD_BYTES);
     assert!(matches!(tasks.add(&task(&long)), Err(Error::TooLarge)));
     assert!(matches!(
         tasks.update(id, |t| t.title = long),
@@ -333,7 +333,7 @@ fn reserved_field_names_are_refused() -> Result {
 }
 
 mod keywords {
-    syncato::record! { pub struct Task in "tasks" { pub r#type: String, pub parent: Option<syncato::Id> } }
+    pari::record! { pub struct Task in "tasks" { pub r#type: String, pub parent: Option<pari::Id> } }
 }
 
 struct ByHand(String);
@@ -369,7 +369,7 @@ fn a_name_that_is_a_keyword_is_stored_without_its_mark() -> Result {
 fn a_full_record_can_still_go_to_the_trash_and_back() -> Result {
     let tasks = db()?.collection::<ByHand>();
     // Format, ID, deleted, collection, count, name, time, device, type and length.
-    let full = syncato::MAX_RECORD_BYTES - (1 + 16 + 1 + 9 + 4 + 8 + 8 + 16 + 5);
+    let full = pari::MAX_RECORD_BYTES - (1 + 16 + 1 + 9 + 4 + 8 + 8 + 16 + 5);
     assert!(matches!(
         tasks.add(&ByHand("x".repeat(full + 1))),
         Err(Error::TooLarge)

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use syncato::{Collection, Error, Key, RecoveryCode, Relay, RelayServer, Rights, Syncato, record};
+use pari::{Collection, Error, Key, Pari, RecoveryCode, Relay, RelayServer, Rights, record};
 
 mod common;
 use common::{Folder, serve};
@@ -24,32 +24,32 @@ record! {
 
 const SOON: Duration = Duration::from_secs(20);
 
-fn add(db: &Syncato, title: &str) -> Result {
+fn add(db: &Pari, title: &str) -> Result {
     db.collection().add(&Task {
         title: title.into(),
     })?;
     Ok(())
 }
 
-fn titles(db: &Syncato) -> Result<Vec<String>> {
+fn titles(db: &Pari) -> Result<Vec<String>> {
     let tasks: Collection<Task> = db.collection();
     let found = tasks.query().order_by(|t| t.title.clone()).to_vec()?;
     Ok(found.into_iter().map(|t| t.title.clone()).collect())
 }
 
-fn new() -> Result<Syncato> {
-    Ok(Syncato::in_memory(Key::generate()?)?)
+fn new() -> Result<Pari> {
+    Ok(Pari::in_memory(Key::generate()?)?)
 }
 
 /// The first device of a space.
-fn first(server: &RelayServer, at: SocketAddr) -> Result<Syncato> {
+fn first(server: &RelayServer, at: SocketAddr) -> Result<Pari> {
     let db = new()?;
     let link = server.add_device("todo", "phone", &at.to_string(), Rights::Manage)?;
     db.connect(link.as_str())?;
     Ok(db)
 }
 
-fn join(host: &Syncato, db: &Syncato, name: &str) -> Result {
+fn join(host: &Pari, db: &Pari, name: &str) -> Result {
     let mut invite = host.invite()?;
     let mut joining = db.join(invite.code(), name)?;
     let mut request = invite.wait(SOON)?.ok_or("nobody asked")?;
@@ -60,7 +60,7 @@ fn join(host: &Syncato, db: &Syncato, name: &str) -> Result {
     Ok(())
 }
 
-fn names(db: &Syncato) -> Result<Vec<(String, bool)>> {
+fn names(db: &Pari) -> Result<Vec<(String, bool)>> {
     let devices = db.devices()?.into_iter();
     Ok(devices.map(|d| (d.name, d.is_this)).collect())
 }
@@ -83,7 +83,7 @@ fn a_new_device_joins_with_a_code_and_keeps_what_it_had() -> Result {
     // Each device has a key of its own for its file.
     let own = Key::generate()?;
     let file = folder.file("laptop.db");
-    let laptop = Syncato::open(&file, own.clone())?;
+    let laptop = Pari::open(&file, own.clone())?;
     assert_fails!(laptop.sync(), Error::NotConnected);
     assert_fails!(laptop.invite(), Error::NotConnected);
     add(&laptop, "Bread")?;
@@ -117,7 +117,7 @@ fn a_new_device_joins_with_a_code_and_keeps_what_it_had() -> Result {
 
     // The file remembers all of it, and opens only with its own key.
     drop((laptop, joining));
-    let again = Syncato::open(&file, own)?;
+    let again = Pari::open(&file, own)?;
     add(&again, "Tea")?;
     assert_eq!(again.sync()?.sent, 1);
     phone.sync()?;
@@ -149,7 +149,7 @@ fn a_device_that_is_turned_away_gets_nothing() -> Result {
     assert!(!joining.wait(Duration::ZERO)?);
 
     // A device without a key and one with a key do not mix.
-    let open = Syncato::in_memory(Key::none())?;
+    let open = Pari::in_memory(Key::none())?;
     let mut invite = phone.invite()?;
     let mut joining = open.join(invite.code(), "open")?;
     assert_fails!(invite.wait(SOON), Error::EncryptionChanged);
@@ -164,7 +164,7 @@ fn a_device_that_is_turned_away_gets_nothing() -> Result {
     }
     assert_fails!(laptop.connect("x"), Error::InvalidLink);
     let shown = format!("{:?} {joining:?} {request:?}", phone.invite()?);
-    assert!(!shown.contains("syncato-join1") && !shown.contains("127."));
+    assert!(!shown.contains("pari-join1") && !shown.contains("127."));
     Ok(())
 }
 
@@ -174,11 +174,11 @@ fn a_lost_device_is_shut_out_and_cannot_read_the_new_key() -> Result {
     let (server, at) = serve(&folder.file("relay.db"))?;
     let file = folder.file("phone.db");
     let own = Key::generate()?;
-    let phone = Syncato::open(&file, own.clone())?;
+    let phone = Pari::open(&file, own.clone())?;
     let link = server.add_device("todo", "phone", &at.to_string(), Rights::Manage)?;
     phone.connect(link.as_str())?;
     // Another program uses the same file.
-    let other_program = Syncato::open(&file, own)?;
+    let other_program = Pari::open(&file, own)?;
     let (laptop, lost) = (new()?, new()?);
     join(&phone, &laptop, "laptop")?;
     // Any device can let others in.
@@ -260,7 +260,7 @@ fn the_recovery_code_brings_everything_back() -> Result {
     let other = RecoveryCode::generate()?;
     assert_fails!(phone.recover(&at, &other, "phone"), Error::InvalidCode);
     assert_fails!(phone.recover("x", &code, "phone"), Error::InvalidLink);
-    let open = Syncato::in_memory(Key::none())?;
+    let open = Pari::in_memory(Key::none())?;
     assert_fails!(open.recover(&at, &code, "phone"), Error::EncryptionChanged);
 
     // It takes the place of the lost one.
@@ -319,7 +319,7 @@ fn a_device_that_may_only_sync_does_only_that() -> Result {
     })?;
     add(&phone, "Milk")?;
     phone.sync()?;
-    let gallery = Syncato::in_memory(Key::none())?;
+    let gallery = Pari::in_memory(Key::none())?;
     gallery.collection::<Photo>();
     let link = server.add_device("todo", "gallery", &at.to_string(), Rights::SyncOnly)?;
     gallery.connect(link.as_str())?;
@@ -339,7 +339,7 @@ fn a_device_that_may_only_sync_does_only_that() -> Result {
     // Devices without any key can add others too.
     let link = server.add_device("open", "a", &at.to_string(), Rights::Manage)?;
     gallery.connect(link.as_str())?;
-    let other = Syncato::in_memory(Key::none())?;
+    let other = Pari::in_memory(Key::none())?;
     join(&gallery, &other, "b")?;
     gallery.replace_key()?;
     assert_fails!(other.sync(), Error::NotAllowed);
@@ -394,7 +394,7 @@ fn a_hook_cannot_sync_inside_a_sync_and_threads_take_turns() -> Result {
 
 /// Calls `f` on another thread while `db` is in the middle of `work`, and gives it time to go wrong.
 fn meanwhile<R: Send>(
-    db: &Syncato,
+    db: &Pari,
     work: impl FnOnce() -> Result,
     f: impl FnOnce() -> R + Send,
 ) -> Result<R> {
@@ -423,7 +423,7 @@ fn nothing_gets_between_the_steps_of_a_sync() -> Result {
         tablet.sync()?;
         Ok(())
     };
-    let sync = |db: &Syncato| -> Result {
+    let sync = |db: &Pari| -> Result {
         db.sync()?;
         Ok(())
     };
@@ -483,7 +483,7 @@ fn a_new_key_leaves_nothing_old_behind() -> Result {
     let (file, copy) = (folder.file("phone.db"), folder.file("copy.db"));
     let own = Key::generate()?;
     let link = server.add_device("todo", "phone", &at.to_string(), Rights::Manage)?;
-    let phone = Syncato::open(&file, own.clone())?;
+    let phone = Pari::open(&file, own.clone())?;
     phone.connect(link.as_str())?;
     add(&phone, "Milk")?;
     phone.sync()?;
@@ -491,14 +491,14 @@ fn a_new_key_leaves_nothing_old_behind() -> Result {
 
     // The relay has a good copy of what is damaged here, and is about to delete it.
     let raw = rusqlite::Connection::open(&file)?;
-    let damage = "UPDATE syncato_rows SET data = zeroblob(300) WHERE in_group <> zeroblob(16)";
+    let damage = "UPDATE pari_rows SET data = zeroblob(300) WHERE in_group <> zeroblob(16)";
     assert_eq!(raw.execute(damage, [])?, 1);
     assert_fails!(phone.collection::<Task>().query().count(), Error::Damaged);
     assert_eq!(phone.replace_key()?.damaged, 0);
     assert_eq!(titles(&phone)?, ["Milk"]);
 
     // An old copy of the file has the old key, so it must not go on as if nothing had happened.
-    let old = Syncato::open(&copy, own)?;
+    let old = Pari::open(&copy, own)?;
     add(&old, "Bread")?;
     assert_fails!(old.sync(), Error::NotAllowed);
     assert_eq!(names(&phone)?, [("phone".into(), true)]);

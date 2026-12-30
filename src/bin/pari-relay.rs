@@ -4,16 +4,16 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
 
-use syncato::{RelayServer, Rights};
+use pari::{RelayServer, Rights};
 
 const USAGE: &str = "\
 Usage:
-  syncato-relay serve <file> [--listen <address:port>]
-  syncato-relay add <file> <space> <device> --address <host:port> --link <new file>
+  pari-relay serve <file> [--listen <address:port>]
+  pari-relay add <file> <space> <device> --address <host:port> --link <new file>
                     [--sync-only]
-  syncato-relay list <file>
-  syncato-relay remove <file> <space> <device>
-  syncato-relay backup <file> <new file>
+  pari-relay list <file>
+  pari-relay remove <file> <space> <device>
+  pari-relay backup <file> <new file>
 
 `serve` creates the file if there is none, and listens on 0.0.0.0:7700 unless told otherwise.
 `add` writes a link for the device to a new file. Whoever has the link can use the relay as that

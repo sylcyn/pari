@@ -1,13 +1,13 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sylcyn/syncato/main/.github/syncato-white.svg">
-    <img src="https://raw.githubusercontent.com/sylcyn/syncato/main/.github/syncato-black.svg" alt="" width="160">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sylcyn/pari/main/.github/pari-white.svg">
+    <img src="https://raw.githubusercontent.com/sylcyn/pari/main/.github/pari-black.svg" alt="" width="160">
   </picture>
   <br>
-  Syncato
+  Pari
 </h1>
 
-Syncato keeps an application's records in an encrypted file that works offline, and merges the changes
+Pari keeps an application's records in an encrypted file that works offline, and merges the changes
 that one person makes on several devices. It needs no accounts.
 
 > **Status:** storage, queries, merging, the relay, and adding, removing and recovering devices work
@@ -16,7 +16,7 @@ that one person makes on several devices. It needs no accounts.
 ## Install
 
 ```sh
-cargo add syncato --features relay
+cargo add pari --features relay
 ```
 
 Leave out `--features relay` if you do not sync over a network.
@@ -26,7 +26,7 @@ It needs Rust 1.95 or later and a C compiler, which builds SQLite.
 ## Use
 
 ```rust
-use syncato::{Key, Syncato, record};
+use pari::{Key, Pari, record};
 
 record! {
     pub struct Task in "tasks" {
@@ -36,7 +36,7 @@ record! {
     }
 }
 
-let db = Syncato::open("todo.db", key)?; // See "Keep the key".
+let db = Pari::open("todo.db", key)?; // See "Keep the key".
 let tasks = db.collection::<Task>();
 
 let id = tasks.add(&Task { title: "Buy milk".into(), done: false, due: None })?;
@@ -53,7 +53,7 @@ let next = tasks
 
 - When a call returns without an error, the change is on disk.
 - The compiler checks queries, so a misspelt field does not build.
-- `Syncato` can be cloned and used from any thread.
+- `Pari` can be cloned and used from any thread.
 - A field can be text, an `i64` or smaller integer, an `f64`, a `bool`, bytes, a list of texts or an `Option` of these. Use
   `Option<Id>` to point to another record, and implement `Field` for your own types.
 
@@ -70,7 +70,7 @@ let key = Key::generate()?;
 save_in_keychain(key.as_bytes());
 
 // Every run
-let db = Syncato::open("todo.db", Key::from_bytes(load_from_keychain())?)?;
+let db = Pari::open("todo.db", Key::from_bytes(load_from_keychain())?)?;
 ```
 
 Without the key the file cannot be read. What was synced can come back from another device or with a
@@ -165,7 +165,7 @@ if joining.wait(Duration::from_secs(60))? {
   whoever uses it shows another number.
 - Only join with a code from a device of your own. Whoever made it gets the records that the new device
   already has.
-- Every device creates a key of its own for `Syncato::open`. The key that they share stays inside the
+- Every device creates a key of its own for `Pari::open`. The key that they share stays inside the
   encrypted files, and your app never handles it.
 - Records that the new device already had stay, and are shared.
 - Every device can add and remove others. `db.devices()` lists them, and `db.remove_device("Pixel 9")`
@@ -217,14 +217,14 @@ Without a device and without a code, the records on the relay cannot be read. Th
 Any computer that your devices can reach will do. Install the program and start it:
 
 ```sh
-cargo install syncato --features relay
-syncato-relay serve relay.db
+cargo install pari --features relay
+pari-relay serve relay.db
 ```
 
 Then make a link for your first device, on the same computer. `--address` is where devices reach the relay:
 
 ```sh
-syncato-relay add relay.db todo phone --address home.example.net:7700 --link phone.link
+pari-relay add relay.db todo phone --address home.example.net:7700 --link phone.link
 ```
 
 `todo` is a space. Devices in the same space sync with each other, so use another one for each app. Move
@@ -234,7 +234,7 @@ That device can then [add the others](#add-a-device).
 Whoever controls the relay's computer has the last word. This shuts a device out:
 
 ```sh
-syncato-relay remove relay.db todo phone
+pari-relay remove relay.db todo phone
 ```
 
 - The connection is encrypted, and both sides prove who they are. You need no domain name and no
@@ -252,7 +252,7 @@ To back it up, use this command, also while the relay is running. Do not copy th
 newest records may be in another one beside it.
 
 ```sh
-syncato-relay backup relay.db backup.db
+pari-relay backup relay.db backup.db
 ```
 
 To restore a backup:
@@ -260,7 +260,7 @@ To restore a backup:
 1. Stop the relay and move `relay.db`, `relay.db-wal` and `relay.db-shm` away, if they exist. An old
    `-wal` file would damage the backup.
 2. Copy the backup to `relay.db` and start the relay. Your devices notice what it lacks and send it.
-3. Run `syncato-relay list relay.db`. A device that you removed after the backup is back, so remove it
+3. Run `pari-relay list relay.db`. A device that you removed after the backup is back, so remove it
    again. One that you added since has to be added again.
 4. If you replaced the key after the backup, replace it again on the device that did so.
 
@@ -268,7 +268,7 @@ If the relay runs in a virtual machine that you set back to a snapshot, restart 
 
 To run a relay inside a program of your own, use `RelayServer`. To sync over another kind of connection,
 implement `Transport` and call `db.sync_with`. Its documentation lists what the relay behind it has to do.
-Your app then brings the devices together itself: they must all use the same key in `Syncato::open`. For
+Your app then brings the devices together itself: they must all use the same key in `Pari::open`. For
 tests, `MemoryRelay` is a relay inside your program.
 
 ### Leave out the encryption
@@ -285,12 +285,12 @@ record! {
 Or for the whole database, which then needs no key:
 
 ```rust
-let db = Syncato::open("todo.db", Key::none())?;
+let db = Pari::open("todo.db", Key::none())?;
 ```
 
 Anyone who can reach the file or the relay can read unencrypted records **and change them unnoticed**,
 so protect both. A program without the key can sync with the same relay by using `Key::none()` and a link
-made with `syncato-relay add` and `--sync-only`. It also receives the encrypted records, but cannot read
+made with `pari-relay add` and `--sync-only`. It also receives the encrypted records, but cannot read
 them and counts them as `damaged`. The relay refuses encrypted records from it and does not let it replace
 one, and it cannot add or remove devices.
 
@@ -340,11 +340,11 @@ gets a good copy from the relay, if it has one.
 
 ## Your own storage
 
-`Syncato::in_memory` keeps nothing, which suits tests. To keep records somewhere else, implement `Store`
-and pass it to `Syncato::with_store`. A store only receives encrypted records, unless you leave out the
+`Pari::in_memory` keeps nothing, which suits tests. To keep records somewhere else, implement `Store`
+and pass it to `Pari::with_store`. A store only receives encrypted records, unless you leave out the
 encryption, and how far each one has synced.
 
-Set `default-features = false` to build without SQLite and C code. This leaves out `Syncato::open`.
+Set `default-features = false` to build without SQLite and C code. This leaves out `Pari::open`.
 
 ## Checks
 
