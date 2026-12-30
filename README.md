@@ -10,9 +10,6 @@
 Pari keeps an application's records in an encrypted file that works offline, and merges the changes
 that one person makes on several devices. It needs no accounts.
 
-> **Status:** storage, queries, merging, the relay, and adding, removing and recovering devices work
-> today. The file format can still change.
-
 ## Install
 
 ```sh
@@ -22,6 +19,8 @@ cargo add pari --features relay
 Leave out `--features relay` if you do not sync over a network.
 
 It needs Rust 1.95 or later and a C compiler, which builds SQLite.
+
+The file format can still change in a later version.
 
 ## Use
 
