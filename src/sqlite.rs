@@ -8,17 +8,27 @@ use rusqlite::{
 use crate::error::Error;
 use crate::store::{Each, Row, RowId, Rows, Store, Work};
 
-/// Marks the file as ours: "Sync" in ASCII.
-const APPLICATION_ID: i32 = 0x5379_6e63;
-const FORMAT: i32 = 3;
-const SCHEMA: &str = "
+/// What a file is for.
+pub struct Kind {
+    /// Marks the file as ours.
+    pub application_id: i32,
+    pub format: i32,
+    pub schema: &'static str,
+}
+
+const RECORDS: Kind = Kind {
+    // "Sync" in ASCII.
+    application_id: 0x5379_6e63,
+    format: 4,
+    schema: "
 CREATE TABLE syncato_rows (
     id BLOB NOT NULL PRIMARY KEY,
     in_group BLOB NOT NULL,
     mark BLOB NOT NULL,
     data BLOB NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX syncato_groups ON syncato_rows (in_group, mark);";
+);
+CREATE INDEX syncato_groups ON syncato_rows (in_group, mark);",
+};
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Keeps rows in an SQLite file. [`Syncato::open`](crate::Syncato::open) uses it.
@@ -29,32 +39,36 @@ impl SqliteStore {
     /// Opens the file at `path`, or creates it and any missing folders. A database from another
     /// program is an error and keeps its contents.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        // SQLite gives some relative names, such as `:memory:`, a meaning of their own.
-        let path = std::path::absolute(path).map_err(Error::store)?;
-        create(&path).map_err(Error::store)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        // Before any setting that would change the file. The transaction makes it one reading, so that
-        // another program cannot create the tables halfway through.
-        let tx = conn.transaction()?;
-        is_new(&tx)?;
-        drop(tx);
-        configure(&conn)?;
-        // Another program may be creating the same file, so take the write lock and look again.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if is_new(&tx)? {
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.pragma_update(None, "user_version", FORMAT)?;
-        }
-        tx.commit()?;
-        Ok(Self(conn))
+        open(path.as_ref(), &RECORDS).map(Self)
     }
 }
 
-/// Creates an empty file that only its owner can read, where the system has such permissions.
-/// SQLite gives its companion files the same ones.
+/// Opens the file at `path`, or creates it and any missing folders.
+pub fn open(path: &Path, kind: &Kind) -> Result<Connection, Error> {
+    // SQLite gives some relative names, such as `:memory:`, a meaning of their own.
+    let path = std::path::absolute(path).map_err(Error::store)?;
+    create(&path).map_err(Error::store)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Before any setting that would change the file. The transaction makes it one reading, so that
+    // another program cannot create the tables halfway through.
+    let tx = conn.transaction()?;
+    is_new(&tx, kind)?;
+    drop(tx);
+    configure(&conn)?;
+    // Another program may be creating the same file, so take the write lock and look again.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if is_new(&tx, kind)? {
+        tx.execute_batch(kind.schema)?;
+        tx.pragma_update(None, "application_id", kind.application_id)?;
+        tx.pragma_update(None, "user_version", kind.format)?;
+    }
+    tx.commit()?;
+    Ok(conn)
+}
+
+/// Creates an empty file unless there is one. SQLite gives its companion files the same permissions.
 fn create(path: &Path) -> std::io::Result<()> {
     if path.exists() {
         return Ok(());
@@ -62,22 +76,32 @@ fn create(path: &Path) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(path) {
+    match new_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         created => created.map(drop),
     }
 }
 
+/// Creates a file that only its owner can read, where the system has such permissions.
+pub fn new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// Whether the file is still empty. Fails if it belongs to another program or version.
-fn is_new(conn: &Connection) -> Result<bool, Error> {
+fn is_new(conn: &Connection, kind: &Kind) -> Result<bool, Error> {
     let number = |sql| conn.query_row(sql, [], |row| row.get::<_, i32>(0));
     match number("PRAGMA application_id")? {
-        APPLICATION_ID if number("PRAGMA user_version")? == FORMAT => Ok(false),
-        APPLICATION_ID => Err(Error::UnknownFormat),
+        id if id == kind.application_id => {
+            if number("PRAGMA user_version")? == kind.format {
+                Ok(false)
+            } else {
+                Err(Error::UnknownFormat)
+            }
+        }
         0 if number("SELECT count(*) FROM sqlite_schema")? == 0
             && number("PRAGMA user_version")? == 0 =>
         {

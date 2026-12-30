@@ -3,14 +3,16 @@
 Syncato keeps an application's records in an encrypted file that works offline, and merges the changes
 that one person makes on several devices. It needs no accounts.
 
-> **Status:** storage, queries, change hooks and merging work today. The server that devices sync
-> through is not built yet, so for now you bring your own connection. The file format can still change.
+> **Status:** storage, queries, change hooks, merging and the relay that devices sync through work
+> today. The file format can still change.
 
 ## Install
 
 ```sh
-cargo add --git https://github.com/sylcyn/syncato
+cargo add --git https://github.com/sylcyn/syncato --features relay
 ```
+
+Leave out `--features relay` if you do not sync over a network.
 
 It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
 
@@ -103,29 +105,80 @@ tasks.delete_forever(id)?; // Cannot be undone.
 
 ### Sync devices
 
-Devices that use the same key can sync through a relay, which keeps the newest encrypted copy of each
-record and can read none of them. `MemoryRelay` is one inside your program, for trying it out and for
-tests:
+Devices that use the same key sync through a relay: a small program that you run yourself. It keeps the
+newest encrypted copy of each record and can read none of them.
 
 ```rust
-let relay = MemoryRelay::new()?;
-let phone = Syncato::in_memory(Key::from_bytes(key)?)?;
-let laptop = Syncato::in_memory(Key::from_bytes(key)?)?;
-
-phone.collection::<Task>().add(&task)?;
-phone.sync_with(&mut relay.clone())?;
-laptop.sync_with(&mut relay.clone())?; // Now the laptop has it too.
+let mut relay = Relay::new(&link)?; // Text that you make on the relay, once for each device.
+db.sync_with(&mut relay)?;
 ```
 
-To sync over a network, implement `Transport` for your connection. Its documentation lists what the
-relay behind it has to do.
+Call `sync_with` when the app opens, after an edit and every few minutes, on another thread than the one
+that draws the app. [Run a relay](#run-a-relay) shows how to get the link. For tests, `MemoryRelay` is a
+relay inside your program.
 
 - When `sync_with` returns without an error, the relay has every change made before the call. The
   exceptions are records that its report counts as `damaged` or `refused`. After an error nothing is
   lost, so call it again later.
 - Edits to different fields of a record are both kept. If two devices edit the same field, the later
-  edit wins by their clocks, so a device whose clock is wrong can win or lose unfairly.
+  edit wins by their clocks. A device whose clock is more than 10 minutes off gets `Error::WrongClock`
+  instead of a sync. Edits that it made meanwhile keep the wrong time.
 - Moving a record to the trash does not undo edits to it. Deleting one forever does, on every device.
+
+### Run a relay
+
+Any computer that your devices can reach will do. Install the program and start it:
+
+```sh
+cargo install --git https://github.com/sylcyn/syncato --features relay
+syncato-relay serve relay.db
+```
+
+Then make a link for each device, on the same computer. `--address` is where devices reach the relay:
+
+```sh
+syncato-relay add relay.db todo phone --address home.example.net:7700 --link phone.link
+```
+
+`todo` is a space. Devices in the same space sync with each other, so use another one for each app. Move
+the text in `phone.link` to the app on that device, keep it where the app keeps its key, and delete the
+file. The link lets a device reach the relay and the key lets it read the records, so it needs both.
+
+If you lose a device, shut it out:
+
+```sh
+syncato-relay remove relay.db todo phone
+```
+
+It keeps the records and the key that it already had. The other devices go on as before.
+
+- The connection is encrypted, and both sides prove who they are. You need no domain name and no
+  certificate.
+- To reach a relay at home from elsewhere, open its port, which is 7700, on your router, or use a private
+  network such as WireGuard.
+- Whoever has a copy of the relay's file cannot read encrypted records or call your relay, but can pose
+  as it. Protect the file and its backups.
+- A space holds up to 1 GiB. After that, larger and new records are `refused`.
+
+To back it up, use this command, also while the relay is running. Do not copy the file yourself: the
+newest records may be in another one beside it.
+
+```sh
+syncato-relay backup relay.db backup.db
+```
+
+To restore a backup:
+
+1. Stop the relay and move `relay.db`, `relay.db-wal` and `relay.db-shm` away, if they exist. An old
+   `-wal` file would damage the backup.
+2. Copy the backup to `relay.db` and start the relay. Your devices notice what it lacks and send it.
+3. Run `syncato-relay list relay.db`. A device that you removed after the backup is back, so remove it
+   again. One that you added since needs a new link.
+
+If the relay runs in a virtual machine that you set back to a snapshot, restart the relay in it.
+
+To run a relay inside a program of your own, use `RelayServer`. To sync over another kind of connection,
+implement `Transport`. Its documentation lists what the relay behind it has to do.
 
 ### Leave out the encryption
 
@@ -171,7 +224,7 @@ share a collection. Deleting a record forever leaves a small marker behind. Two 
 can be recognised as such.
 
 They can also see which records are waiting to sync. A relay sees how large each record is and when it
-changes, but not its collection.
+changes, but not its collection. It also knows which device sent it and from which address.
 
 Someone who can change the file can remove a record or put back an old copy of one without being
 noticed. So can a relay, but it cannot make a device forget an edit that the device already has.
@@ -197,14 +250,14 @@ Set `default-features = false` to build without SQLite and C code. This leaves o
 
 ## Checks
 
-`cargo test` includes a simulation of three devices with wrong clocks, lost connections, failing disks
-and a relay restored from an old backup. After every run all devices must have the same records, with no
-edit lost.
+`cargo test --features relay` includes a simulation of three devices with wrong clocks, lost
+connections, failing disks and a relay restored from an old backup. It runs with the storage of the real
+relay too. After every run all devices must have the same records, with no edit lost.
 
 [Kani](https://github.com/model-checking/kani) proves that two edits of a field always have one winner,
 whatever order they arrive in. The proofs are in [`src/proofs.rs`](src/proofs.rs), which names what they
 cover:
 
 ```sh
-cargo kani --no-default-features
+cargo kani --lib --no-default-features
 ```

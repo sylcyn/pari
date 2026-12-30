@@ -3,7 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use syncato::{Answer, Error, Key, MemoryRelay, Record, Syncato, Transport, Upload, record};
+use syncato::{
+    Answer, Checkpoint, Error, Key, MemoryRelay, Page, Record, Syncato, Transport, Upload, record,
+};
 
 type Result<T = ()> = std::result::Result<T, Error>;
 
@@ -36,6 +38,12 @@ fn photo(title: &str) -> Photo {
     }
 }
 
+/// What a new device would get.
+fn page(relay: &MemoryRelay, since: u64) -> Result<Page> {
+    let page = relay.clone().pull(&Checkpoint::default(), since)?;
+    page.ok_or(Error::Busy)
+}
+
 fn device() -> Result<Syncato> {
     Syncato::in_memory(Key::from_bytes([1; 32])?)
 }
@@ -56,7 +64,7 @@ fn photos(db: &Syncato) -> Result<Vec<String>> {
 }
 
 fn shows(relay: &MemoryRelay, text: &str) -> Result<bool> {
-    let records = relay.clone().pull(0)?.records;
+    let records = page(relay, 0)?.records;
     let shown = |data: &[u8]| data.windows(text.len()).any(|part| part == text.as_bytes());
     Ok(records.iter().any(|record| shown(&record.data)))
 }
@@ -105,7 +113,7 @@ fn unencrypted_records_cannot_stand_in_for_encrypted_ones() -> Result {
     attacker.collection().add(&task("forged"))?;
     attacker.collection().add(&photo("forged"))?;
     attacker.sync_with(&mut relay.clone())?;
-    let forged = relay.clone().pull(0)?.records;
+    let forged = page(&relay, 0)?.records;
 
     let db = device()?;
     let id = db.collection().add(&task("real"))?;
@@ -122,21 +130,22 @@ fn unencrypted_records_cannot_stand_in_for_encrypted_ones() -> Result {
     assert_eq!(tasks(&db)?, ["real"]);
 
     // Nor does it when the forgery sits where the real record belongs.
-    let page = relay.clone().pull(2)?;
+    let page = page(&relay, 2)?;
     let upload = |data: &[u8], replaces| Upload {
         row: page.records[0].row,
         replaces,
         data: data.to_vec(),
     };
     let first = upload(&forged[0].data, page.records[0].version);
-    let answers = relay.clone().push(&page.relay, &[first])?;
+    let answers = relay.clone().push(&page.newest, &[first])?;
+    let answers = answers.ok_or(Error::Busy)?.answers;
     assert_eq!(answers, [Answer::Stored(4)]);
     assert_eq!(db.sync_with(&mut relay.clone())?.damaged, 1);
 
     // One that uses some unencrypted records takes in only those.
     assert_eq!(photos(&db)?, [""; 0]);
     let second = upload(&forged[1].data, 5);
-    relay.clone().push(&page.relay, &[second])?;
+    relay.clone().push(&page.newest, &[second])?;
     let report = db.sync_with(&mut relay.clone())?;
     assert_eq!((report.received, report.damaged), (1, 2));
     assert_eq!(photos(&db)?, ["forged"]);

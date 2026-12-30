@@ -10,7 +10,7 @@ use crate::id::{Id, TEST_CLOCK};
 use crate::key::Key;
 use crate::record::{Cell, State};
 use crate::store::{MemoryStore, RowId, Store, Work};
-use crate::sync::{Answer, MemoryRelay, Page, Relay, RelayId, Transport, Upload};
+use crate::sync::{Checkpoint, MemoryRelay, Page, Receipt, Relay, Transport, Upload};
 
 const RUNS: u64 = 400;
 const STEPS: u64 = 70;
@@ -148,14 +148,49 @@ impl Device {
     }
 }
 
+/// A relay that can be set back to a backup.
+pub(crate) trait TestRelay: Transport + Clone {
+    type Backup;
+    fn backup(&self) -> Result<Self::Backup, Error>;
+    /// Nobody tells the relay about this. It only starts, as it does every day.
+    fn restore(&self, backup: &Self::Backup) -> Result<(), Error>;
+    fn start(&self) -> Result<(), Error>;
+    fn data(&self) -> Result<BTreeMap<RowId, Vec<u8>>, Error>;
+}
+
+impl TestRelay for MemoryRelay {
+    type Backup = Relay;
+
+    fn backup(&self) -> Result<Relay, Error> {
+        Ok(lock(&self.0).clone())
+    }
+
+    fn restore(&self, backup: &Relay) -> Result<(), Error> {
+        lock(&self.0).clone_from(backup);
+        self.start()
+    }
+
+    fn start(&self) -> Result<(), Error> {
+        lock(&self.0).start()
+    }
+
+    fn data(&self) -> Result<BTreeMap<RowId, Vec<u8>>, Error> {
+        let records = lock(&self.0).records.clone();
+        Ok(records
+            .into_iter()
+            .map(|(row, (_, data))| (row, data))
+            .collect())
+    }
+}
+
 /// Loses requests and answers, and lets other things happen while it waits for the relay.
-struct Network<'a> {
-    relay: MemoryRelay,
+struct Network<'a, R> {
+    relay: R,
     random: Random,
     meanwhile: &'a mut dyn FnMut(),
 }
 
-impl Network<'_> {
+impl<R> Network<'_, R> {
     fn may_fail(&mut self) -> Result<(), Error> {
         if self.random.one_in(12) {
             return Err(Error::relay("the connection was lost"));
@@ -164,12 +199,12 @@ impl Network<'_> {
     }
 }
 
-impl Transport for Network<'_> {
-    fn pull(&mut self, since: u64) -> Result<Page, Error> {
+impl<R: Transport> Transport for Network<'_, R> {
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>, Error> {
         self.may_fail()?;
-        let mut page = self.relay.pull(since)?;
+        let mut page = self.relay.pull(known, since)?;
         // Short pages, so that a failure can come between two of them.
-        if page.records.len() > 3 {
+        if let Some(page) = page.as_mut().filter(|page| page.records.len() > 3) {
             page.records.truncate(3);
             page.more = true;
         }
@@ -178,12 +213,12 @@ impl Transport for Network<'_> {
         Ok(page)
     }
 
-    fn push(&mut self, relay: &RelayId, records: &[Upload]) -> Result<Vec<Answer>, Error> {
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>, Error> {
         self.may_fail()?;
-        let versions = self.relay.push(relay, records)?;
+        let receipt = self.relay.push(known, records)?;
         (self.meanwhile)();
         self.may_fail()?;
-        Ok(versions)
+        Ok(receipt)
     }
 }
 
@@ -240,11 +275,10 @@ fn three_devices(random: &mut Random) -> Result<Vec<Device>, Error> {
     Ok(devices)
 }
 
-fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
+fn run<R: TestRelay>(seed: u64, relay: &R, count: &mut [u64; 5]) -> Result<(), Error> {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut devices = three_devices(&mut random)?;
-    let relay = MemoryRelay::new()?;
-    let mut backup = lock(&relay.0).clone();
+    let mut backup = relay.backup()?;
     let (mut truth, mut ids) = (Truth::default(), Vec::new());
     let mut delivered = Delivered::new();
 
@@ -263,14 +297,17 @@ fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
                 let mut replaced = false;
                 let mut meanwhile = || {
                     if chance.one_in(12) {
-                        replace(&relay, &backup, &mut delivered);
+                        if let Err(e) = relay.restore(&backup) {
+                            failed = Err(e);
+                        }
+                        delivered.clear();
                         replaced = true;
                     }
                     for _ in 0..chance.below(4) {
                         let done = match chance.below(4) {
                             0 => device.edit_something(&mut ids, &mut chance),
-                            1 => sync(other, &relay, &mut delivered),
-                            2 => sync(device, &relay, &mut delivered),
+                            1 => sync(other, relay, &mut delivered),
+                            2 => sync(device, relay, &mut delivered),
                             _ => continue,
                         };
                         count[0] += 1;
@@ -313,17 +350,19 @@ fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
                 *lock(&devices[at].disk.failing) = failing;
                 count[3] += 1;
             }
-            18 if random.one_in(3) => backup = lock(&relay.0).clone(),
+            18 if random.one_in(3) => backup = relay.backup()?,
             19 if random.one_in(4) => {
-                replace(&relay, &backup, &mut delivered);
+                relay.restore(&backup)?;
+                delivered.clear();
                 count[4] += 1;
             }
+            _ if random.one_in(2) => relay.start()?,
             _ => {}
         }
         for device in &devices {
             truth.learn(device.states()?);
         }
-        check_delivered(&devices[0], &relay, &delivered)?;
+        check_delivered(&devices[0], relay, &delivered)?;
     }
 
     for device in &devices {
@@ -334,19 +373,11 @@ fn run(seed: u64, count: &mut [u64; 5]) -> Result<(), Error> {
             device.db.sync_with(&mut relay.clone())?;
         }
     }
-    check_end(seed, &devices, &relay, &truth)
+    check_end(seed, &devices, relay, &truth)
 }
 
 /// Everything that finished syncs promised to have brought to the relay.
 type Delivered = BTreeMap<RowId, State>;
-
-/// Restores the relay from a backup. What came after it is no longer there.
-fn replace(relay: &MemoryRelay, backup: &Relay, delivered: &mut Delivered) {
-    let mut old = backup.clone();
-    old.id = crate::key::random().unwrap_or_default();
-    *lock(&relay.0) = old;
-    delivered.clear();
-}
 
 fn deliver(states: Delivered, delivered: &mut Delivered) -> Result<(), Error> {
     for (row, state) in states {
@@ -356,7 +387,7 @@ fn deliver(states: Delivered, delivered: &mut Delivered) -> Result<(), Error> {
     Ok(())
 }
 
-fn sync(device: &Device, relay: &MemoryRelay, delivered: &mut Delivered) -> Result<(), Error> {
+fn sync(device: &Device, relay: &impl TestRelay, delivered: &mut Delivered) -> Result<(), Error> {
     let before = device.states()?;
     device.db.sync_with(&mut relay.clone())?;
     deliver(before, delivered)
@@ -382,13 +413,13 @@ fn restore(
 /// What a finished sync delivered must still be on the relay.
 fn check_delivered(
     reader: &Device,
-    relay: &MemoryRelay,
+    relay: &impl TestRelay,
     delivered: &Delivered,
 ) -> Result<(), Error> {
+    let data = relay.data()?;
     for (row, state) in delivered {
-        let found = lock(&relay.0).records.get(row).cloned();
-        let (_, data) = found.ok_or(Error::Damaged)?;
-        let on_relay = reader.db.state(row, &data)?;
+        let data = data.get(row).ok_or(Error::Damaged)?;
+        let on_relay = reader.db.state(row, data)?;
         let mut both = on_relay.clone();
         both.merge(state)?;
         assert_eq!(both, on_relay, "a delivered edit left the relay");
@@ -399,7 +430,7 @@ fn check_delivered(
 fn check_end(
     seed: u64,
     devices: &[Device],
-    relay: &MemoryRelay,
+    relay: &impl TestRelay,
     truth: &Truth,
 ) -> Result<(), Error> {
     let first = devices[0].states()?;
@@ -418,7 +449,7 @@ fn check_end(
             "a hook missed a change in run {seed}"
         );
     }
-    assert_eq!(lock(&relay.0).records.len(), first.len());
+    assert_eq!(relay.data()?.len(), first.len());
     let mut kept = Truth::default();
     kept.learn(first);
     assert_eq!(
@@ -431,17 +462,21 @@ fn check_end(
     Ok(())
 }
 
-#[test]
-fn devices_agree_and_lose_nothing_whatever_goes_wrong() -> Result<(), Error> {
+/// Does many random runs, each with a relay from `new`.
+pub(crate) fn simulate<R: TestRelay>(
+    runs: u64,
+    new: impl Fn() -> Result<R, Error> + Sync,
+) -> Result<(), Error> {
     let mut count = [0; 5];
     std::thread::scope(|scope| {
         let threads: Vec<_> = (0..THREADS)
             .map(|first| {
+                let new = &new;
                 scope.spawn(move || {
                     let mut count = [0; 5];
-                    let mut seeds = (1..=RUNS).skip(first).step_by(THREADS);
+                    let mut seeds = (1..=runs).skip(first).step_by(THREADS);
                     seeds
-                        .try_for_each(|seed| run(seed, &mut count))
+                        .try_for_each(|seed| run(seed, &new()?, &mut count))
                         .map(|()| count)
                 })
             })
@@ -457,10 +492,75 @@ fn devices_agree_and_lose_nothing_whatever_goes_wrong() -> Result<(), Error> {
     })?;
     let [meanwhile, finished, failed, restarts, restores] = count;
     println!(
-        "{RUNS} runs: {finished} syncs, {failed} failed ones, {meanwhile} interruptions, \
+        "{runs} runs: {finished} syncs, {failed} failed ones, {meanwhile} interruptions, \
          {restarts} restarts, {restores} relays restored from a backup"
     );
-    assert!(count.iter().all(|count| *count > RUNS / 2), "{count:?}");
+    assert!(count.iter().all(|count| *count > runs / 2), "{count:?}");
+    Ok(())
+}
+
+#[test]
+fn devices_agree_and_lose_nothing_whatever_goes_wrong() -> Result<(), Error> {
+    simulate(RUNS, MemoryRelay::new)
+}
+
+/// Receives, but sends nothing.
+struct OnlyDown(MemoryRelay);
+
+impl Transport for OnlyDown {
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>, Error> {
+        self.0.pull(known, since)
+    }
+
+    fn push(&mut self, _: &Checkpoint, _: &[Upload]) -> Result<Option<Receipt>, Error> {
+        Err(Error::relay("the connection was lost"))
+    }
+}
+
+/// Does something between the relay's work and its answer.
+struct Slow<F>(MemoryRelay, Option<F>);
+
+impl<F: FnOnce() -> Result<(), Error>> Transport for Slow<F> {
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>, Error> {
+        self.0.pull(known, since)
+    }
+
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>, Error> {
+        let receipt = self.0.push(known, records)?;
+        self.1.take().map_or(Ok(()), |meanwhile| meanwhile())?;
+        Ok(receipt)
+    }
+}
+
+/// The relay stored a record and was then set back. By the time that its answer arrives, the
+/// device already knows of higher versions of the restored relay.
+#[test]
+fn a_late_answer_from_before_a_restore_does_not_count() -> Result<(), Error> {
+    let relay = MemoryRelay::new()?;
+    let key = Key::from_bytes([1; 32])?;
+    let (db, other) = (Syncato::in_memory(key.clone())?, Syncato::in_memory(key)?);
+    let task = |title: &str| Task {
+        title: title.into(),
+        done: false,
+        priority: 0,
+    };
+    db.collection().add(&task("a"))?;
+    db.sync_with(&mut relay.clone())?;
+    let backup = relay.backup()?;
+    db.collection().add(&task("b"))?;
+    let meanwhile = || {
+        relay.restore(&backup)?;
+        for title in ["c", "d", "e"] {
+            other.collection().add(&task(title))?;
+        }
+        other.sync_with(&mut relay.clone())?;
+        // Receives those, but its own record does not get through.
+        let result = db.sync_with(&mut OnlyDown(relay.clone()));
+        assert!(matches!(result, Err(Error::Relay(_))), "{result:?}");
+        Ok(())
+    };
+    db.sync_with(&mut Slow(relay.clone(), Some(meanwhile)))?;
+    assert_eq!(relay.data()?.len(), 5);
     Ok(())
 }
 
@@ -488,7 +588,8 @@ fn a_record_from_a_newer_app_is_left_alone_and_holds_up_no_edit() -> Result<(), 
     new.db.sync_with(relay)?;
     old.db.sync_with(relay)?;
 
-    let page = relay.pull(0)?;
+    let known = Checkpoint::default();
+    let page = relay.pull(&known, 0)?.ok_or(Error::Busy)?;
     let row = page.records[0].row;
     let secrets = crate::key::Secrets::new(&key);
     let data = secrets.seal(&row, &[99, 1, 2, 3])?;
@@ -497,7 +598,7 @@ fn a_record_from_a_newer_app_is_left_alone_and_holds_up_no_edit() -> Result<(), 
         replaces: page.records[0].version,
         data: data.clone(),
     };
-    relay.push(&page.relay, &[upload])?;
+    relay.push(&known, &[upload])?;
 
     old.tasks().update(id, |t| t.done = true)?;
     old.tasks().add(&title("mine"))?;
@@ -533,7 +634,8 @@ fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
     assert_eq!(to.collection::<Photo>().query().count()?, 0);
 
     let none = crate::key::Secrets::new(&Key::none());
-    let mut page = relay.pull(0)?;
+    let known = Checkpoint::default();
+    let mut page = relay.pull(&known, 0)?.ok_or(Error::Busy)?;
     page.records
         .sort_by_key(|record| none.open(&record.row, &record.data).is_err());
     let photo = none.open(&page.records[0].row, &page.records[0].data)?;
@@ -541,7 +643,7 @@ fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
         let replaces = if at == 0 { page.records[1].version } else { 0 };
         let data = none.seal(&row, &photo)?;
         relay.push(
-            &page.relay,
+            &known,
             &[Upload {
                 row,
                 replaces,
@@ -558,7 +660,7 @@ fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
         };
         let data = none.seal(&row, &[&[99], &photo[1..]].concat())?;
         relay.push(
-            &page.relay,
+            &known,
             &[Upload {
                 row,
                 replaces,

@@ -11,7 +11,7 @@ use crate::key::{Key, Secrets, random};
 use crate::query::Query;
 use crate::record::{MAX_RECORD_BYTES, Record, State};
 use crate::store::{MemoryStore, Row, RowId, Rows, Store, Work};
-use crate::sync::{Mark, RelayId};
+use crate::sync::{Checkpoint, Line, Mark};
 use crate::value::{Reader, Value, write_bytes, write_len};
 
 /// Holds [`About`].
@@ -291,10 +291,9 @@ impl Syncato {
         about.write(&self.0.secrets, rows)
     }
 
-    /// The relay that this device last synced with, and how far it came.
-    pub(crate) fn place(&self) -> Result<(RelayId, u64), Error> {
-        let about = self.read(|rows| self.about(rows))?;
-        Ok((about.relay, about.since))
+    /// Where this device stands with the relay.
+    pub(crate) fn place(&self) -> Result<Place, Error> {
+        self.read(|rows| Ok(self.about(rows)?.place()))
     }
 
     /// Changes one record in one step. `change` returns what it did, or `None` for nothing.
@@ -374,18 +373,44 @@ fn once<R>(
 pub struct About {
     /// Tells this device's edits from those of others.
     device: [u8; 16],
-    pub relay: RelayId,
-    /// The relay's last version that this device has seen.
+    /// What the marks of the rows refer to.
+    pub line: Line,
+    /// The highest version that the relay is known to have given out.
+    pub known: Checkpoint,
+    /// This device has received everything on the relay up to this version.
     pub since: u64,
     /// See [`Inner::unencrypted`].
     unencrypted: BTreeSet<String>,
 }
 
+/// The part of [`About`] that syncing changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub line: Line,
+    pub known: Checkpoint,
+    pub since: u64,
+}
+
 impl About {
+    pub const fn place(&self) -> Place {
+        Place {
+            line: self.line,
+            known: self.known,
+            since: self.since,
+        }
+    }
+
+    /// Forgets what is on the relay, so that the next sync compares every row again.
+    pub fn start_over(&mut self) -> Result<(), Error> {
+        (self.line, self.known, self.since) = (random()?, Checkpoint::default(), 0);
+        Ok(())
+    }
+
     fn new() -> Result<Self, Error> {
         Ok(Self {
             device: random()?,
-            relay: [0; 16],
+            line: random()?,
+            known: Checkpoint::default(),
             since: 0,
             unencrypted: BTreeSet::new(),
         })
@@ -399,8 +424,12 @@ impl About {
         let mut from = Reader(&plain);
         let about = Self {
             device: from.array()?,
-            relay: from.array()?,
-            since: u64::from_be_bytes(from.array()?),
+            line: from.array()?,
+            known: Checkpoint {
+                run: from.array()?,
+                version: from.number()?,
+            },
+            since: from.number()?,
             unencrypted: (0..from.len()?)
                 .map(|_| from.text())
                 .collect::<Result<_, _>>()?,
@@ -413,8 +442,9 @@ impl About {
     }
 
     fn write(&self, secrets: &Secrets, rows: &mut dyn Rows) -> Result<(), Error> {
-        let since = self.since.to_be_bytes();
-        let mut plain = [&self.device[..], &self.relay, &since].concat();
+        let numbers = [self.known.version, self.since].map(u64::to_be_bytes);
+        let mut plain = [&self.device[..], &self.line, &self.known.run].concat();
+        plain.extend_from_slice(numbers.as_flattened());
         write_len(&mut plain, self.unencrypted.len())?;
         for name in &self.unencrypted {
             write_bytes(&mut plain, name.as_bytes())?;

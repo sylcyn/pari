@@ -19,7 +19,7 @@ pub enum Error {
     /// Records of this kind were saved before it became unencrypted, or the other way round. See
     /// [`record!`](crate::record!).
     EncryptionChanged,
-    /// The file belongs to another program. Its contents were not changed.
+    /// The file belongs to another program, or has another purpose. Its contents were not changed.
     NotSyncato,
     /// The data was saved in a format that this version does not know.
     UnknownFormat,
@@ -40,6 +40,18 @@ pub enum Error {
     NoRandomNumbers,
     /// The text is not an [`Id`].
     InvalidId,
+    /// The text is not a link to a relay.
+    InvalidLink,
+    /// The relay does not let this device in, normally because its owner removed it.
+    NotAllowed,
+    /// The clocks of this device and the relay are more than 10 minutes apart. The newest edit wins,
+    /// so a wrong clock would make the wrong one win. Both are in milliseconds since 1970.
+    WrongClock {
+        /// This device's clock.
+        device: u64,
+        /// The relay's clock.
+        relay: u64,
+    },
     /// Reading or writing the store failed.
     Store(Box<dyn std::error::Error + Send + Sync>),
     /// The relay could not be reached or did not do its part.
@@ -80,6 +92,16 @@ impl fmt::Display for Error {
             Self::Busy => f.write_str("the database was used inside a change to it"),
             Self::NoRandomNumbers => f.write_str("the system has no secure random numbers"),
             Self::InvalidId => f.write_str("not a record ID"),
+            Self::InvalidLink => f.write_str("not a link to a relay"),
+            Self::NotAllowed => f.write_str("the relay does not let this device in"),
+            Self::WrongClock { device, relay } => {
+                let minutes = device.abs_diff(*relay) / 60_000;
+                let way = if device > relay { "ahead of" } else { "behind" };
+                write!(
+                    f,
+                    "this device's clock is {minutes} minutes {way} the relay's"
+                )
+            }
             Self::Store(cause) => write!(f, "storage failed: {cause}"),
             Self::Relay(cause) => write!(f, "syncing failed: {cause}"),
         }

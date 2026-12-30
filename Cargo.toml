@@ -16,16 +16,23 @@ all-features = true
 default = ["sqlite"]
 # `Syncato::open` and `SqliteStore`.
 sqlite = ["dep:rusqlite"]
+# `Relay`, `RelayServer` and the program `syncato-relay`.
+relay = ["sqlite", "dep:snow", "rusqlite/fallible_uint"]
 
 [dependencies]
 blake3 = { version = "1.8.9", default-features = false, features = ["pure", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = { version = "0.4.4", default-features = false }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"], optional = true }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+
+[[bin]]
+name = "syncato-relay"
+required-features = ["relay"]
 
 [[example]]
 name = "todo"
@@ -34,6 +41,10 @@ required-features = ["sqlite"]
 [[test]]
 name = "file"
 required-features = ["sqlite"]
+
+[[test]]
+name = "relay"
+required-features = ["relay"]
 
 [lints.rust]
 unsafe_code = "forbid"

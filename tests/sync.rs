@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use syncato::{
-    Answer, ChangeKind, Collection, Download, Error, Key, MemoryRelay, MemoryStore, Page, RelayId,
-    Row, Store, Syncato, Transport, Upload, record,
+    Answer, ChangeKind, Checkpoint, Collection, Download, Error, Key, MemoryRelay, MemoryStore,
+    Page, Receipt, Row, Store, Syncato, Transport, Upload, record,
 };
 
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -36,18 +36,31 @@ fn titles(tasks: &Collection<Task>) -> Result<Vec<String>> {
     Ok(found.into_iter().map(|t| t.title.clone()).collect())
 }
 
+/// What a new device would get.
+fn page(relay: &MemoryRelay, since: u64) -> Result<Page> {
+    relay
+        .clone()
+        .pull(&Checkpoint::default(), since)?
+        .ok_or(Error::Busy)
+}
+
+fn offer(relay: &MemoryRelay, records: &[Upload]) -> Result<Vec<Answer>> {
+    let receipt = relay.clone().push(&Checkpoint::default(), records)?;
+    Ok(receipt.ok_or(Error::Busy)?.answers)
+}
+
 /// Changes what a real relay sends.
 struct Bad(MemoryRelay, fn(&mut Page));
 
 impl Transport for Bad {
-    fn pull(&mut self, since: u64) -> Result<Page> {
-        let mut page = self.0.pull(since)?;
-        self.1(&mut page);
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>> {
+        let mut page = self.0.pull(known, since)?;
+        page.iter_mut().for_each(self.1);
         Ok(page)
     }
 
-    fn push(&mut self, relay: &RelayId, records: &[Upload]) -> Result<Vec<Answer>> {
-        self.0.push(relay, records)
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>> {
+        self.0.push(known, records)
     }
 }
 
@@ -55,16 +68,19 @@ impl Transport for Bad {
 struct Empty(Vec<Answer>);
 
 impl Transport for Empty {
-    fn pull(&mut self, _: u64) -> Result<Page> {
-        Ok(Page {
-            relay: [5; 16],
+    fn pull(&mut self, _: &Checkpoint, _: u64) -> Result<Option<Page>> {
+        Ok(Some(Page {
+            newest: Checkpoint::default(),
             records: vec![],
             more: false,
-        })
+        }))
     }
 
-    fn push(&mut self, _: &RelayId, _: &[Upload]) -> Result<Vec<Answer>> {
-        Ok(self.0.clone())
+    fn push(&mut self, _: &Checkpoint, _: &[Upload]) -> Result<Option<Receipt>> {
+        Ok(Some(Receipt {
+            newest: Checkpoint::default(),
+            answers: self.0.clone(),
+        }))
     }
 }
 
@@ -134,25 +150,43 @@ fn many_records_arrive_in_several_pages() -> Result {
 
 #[test]
 fn a_relay_takes_only_what_replaces_the_version_it_has() -> Result {
-    let relay = &mut MemoryRelay::new()?;
-    let id = relay.pull(0)?.relay;
+    let relay = &MemoryRelay::new()?;
     let upload = |replaces| Upload {
         row: [1; 16],
         replaces,
         data: vec![1],
     };
-    assert_eq!(relay.push(&[9; 16], &[upload(0)])?, [Answer::Outdated]);
     assert_eq!(
-        relay.push(&id, &[upload(1), upload(0)])?,
+        offer(relay, &[upload(1), upload(0)])?,
         [Answer::Outdated, Answer::Stored(1)]
     );
-    let answer = relay.push(&id, &[upload(0), upload(1), upload(1)])?;
     assert_eq!(
-        answer,
+        offer(relay, &[upload(0), upload(1), upload(1)])?,
         [Answer::Outdated, Answer::Stored(2), Answer::Outdated]
     );
-    assert_eq!(relay.pull(1)?.records.len(), 1);
-    assert_eq!(relay.pull(2)?.records, []);
+    assert_eq!(page(relay, 1)?.records.len(), 1);
+    assert_eq!(page(relay, 2)?.records, []);
+
+    let newest = page(relay, 0)?.newest;
+    let older = Checkpoint {
+        version: 1,
+        ..newest
+    };
+    for known in [newest, older] {
+        assert!(relay.clone().pull(&known, 0)?.is_some());
+    }
+    let (higher, run) = (3, [9; 16]);
+    for lost in [
+        Checkpoint {
+            version: higher,
+            ..newest
+        },
+        Checkpoint { run, ..newest },
+    ] {
+        assert_eq!(relay.clone().pull(&lost, 0)?, None);
+        assert_eq!(relay.clone().push(&lost, &[upload(2)])?, None);
+    }
+    assert_eq!(page(relay, 0)?.newest, newest);
     Ok(())
 }
 
@@ -167,7 +201,8 @@ fn a_relay_that_misbehaves_is_an_error_and_loses_nothing() -> Result {
     let (db, tasks) = device(1)?;
     tasks.add(&task("a"))?;
 
-    let pages: [fn(&mut Page); 4] = [
+    let pages: [fn(&mut Page); 5] = [
+        |page| page.newest.version = 1,
         |page| page.records.reverse(),
         |page| page.records[1].version = page.records[0].version,
         |page| page.records[0].version = 0,
@@ -178,7 +213,8 @@ fn a_relay_that_misbehaves_is_an_error_and_loses_nothing() -> Result {
         assert!(matches!(result, Err(Error::Relay(_))), "{result:?}");
         assert_eq!(titles(&tasks)?, ["a"]);
     }
-    for answers in [0, 1, 2].map(|n| vec![Answer::Outdated; n]) {
+    let counts = [0, 1, 2].map(|n| vec![Answer::Outdated; n]);
+    for answers in counts.into_iter().chain([vec![Answer::Stored(1)]]) {
         let result = db.sync_with(&mut Empty(answers));
         assert!(matches!(result, Err(Error::Relay(_))), "{result:?}");
     }
@@ -195,20 +231,20 @@ fn a_damaged_copy_on_the_relay_is_counted_and_replaced_by_a_good_one() -> Result
     let ((db, tasks), (new, copies)) = (device(1)?, device(1)?);
     tasks.add(&task("a"))?;
     db.sync_with(relay)?;
-    let page = relay.pull(0)?;
+    let page = page(relay, 0)?;
     let damage = |record: &Download| Upload {
         row: record.row,
         replaces: record.version,
         data: vec![0; 300],
     };
-    relay.push(&page.relay, &[damage(&page.records[0])])?;
+    offer(relay, &[damage(&page.records[0])])?;
     // One that would replace what the database knows about itself.
     let about = Upload {
         row: [0; 16],
         replaces: 0,
         data: vec![],
     };
-    relay.push(&page.relay, &[about])?;
+    offer(relay, &[about])?;
 
     assert_eq!(new.sync_with(relay)?.damaged, 2);
     let report = db.sync_with(relay)?;
@@ -226,7 +262,7 @@ fn a_device_with_another_key_reads_nothing_and_breaks_nothing() -> Result {
     tasks.add(&task("private words"))?;
     theirs.add(&task("theirs"))?;
     db.sync_with(relay)?;
-    let shown = format!("{:?}", relay.pull(0)?.records);
+    let shown = format!("{:?}", page(relay, 0)?.records);
     assert!(!shown.contains(&format!("{:?}", b"private words").replace(['[', ']'], "")));
     assert_eq!(stranger.sync_with(relay)?.damaged, 1);
     db.sync_with(relay)?;
@@ -261,30 +297,29 @@ fn a_failed_write_leaves_the_memory_store_as_it_was() -> Result {
 struct Late<P, U>(MemoryRelay, Option<P>, Option<U>);
 
 impl<P: FnOnce() -> Result, U: FnOnce() -> Result> Transport for Late<P, U> {
-    fn pull(&mut self, since: u64) -> Result<Page> {
-        let page = self.0.pull(since)?;
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>> {
+        let page = self.0.pull(known, since)?;
         self.1.take().map_or(Ok(()), |f| f())?;
         Ok(page)
     }
 
-    fn push(&mut self, relay: &RelayId, records: &[Upload]) -> Result<Vec<Answer>> {
-        let answers = self.0.push(relay, records)?;
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>> {
+        let answers = self.0.push(known, records)?;
         self.2.take().map_or(Ok(()), |f| f())?;
         Ok(answers)
     }
 }
 
-/// A relay with the same records and another name.
+/// Another relay with the same records.
 fn restored(relay: &MemoryRelay) -> Result<MemoryRelay> {
     let new = MemoryRelay::new()?;
-    let id = new.clone().pull(0)?.relay;
-    let records = relay.clone().pull(0)?.records.into_iter();
+    let records = page(relay, 0)?.records.into_iter();
     let records = records.map(|record| Upload {
         row: record.row,
         replaces: 0,
         data: record.data,
     });
-    new.clone().push(&id, &records.collect::<Vec<_>>())?;
+    offer(&new, &records.collect::<Vec<_>>())?;
     Ok(new)
 }
 
@@ -320,11 +355,11 @@ fn a_late_answer_from_a_replaced_relay_does_no_harm() -> Result {
 struct Small(MemoryRelay);
 
 impl Transport for Small {
-    fn pull(&mut self, since: u64) -> Result<Page> {
-        self.0.pull(since)
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>> {
+        self.0.pull(known, since)
     }
 
-    fn push(&mut self, relay: &RelayId, records: &[Upload]) -> Result<Vec<Answer>> {
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>> {
         if records
             .iter()
             .map(|record| record.data.len())
@@ -332,9 +367,12 @@ impl Transport for Small {
             > 1024 * 1024 + 1000
         {
             assert_eq!(records.len(), 1, "a large record must come alone");
-            return Ok(vec![Answer::Refused]);
+            return Ok(Some(Receipt {
+                newest: *known,
+                answers: vec![Answer::Refused],
+            }));
         }
-        self.0.push(relay, records)
+        self.0.push(known, records)
     }
 }
 
@@ -377,22 +415,52 @@ fn a_record_that_outgrew_the_relay_does_not_hold_up_others_and_can_shrink() -> R
 struct Endless;
 
 impl Transport for Endless {
-    fn pull(&mut self, since: u64) -> Result<Page> {
+    fn pull(&mut self, _: &Checkpoint, since: u64) -> Result<Option<Page>> {
+        let version = since + 1;
         let record = Download {
             row: [3; 16],
-            version: since + 1,
+            version,
             data: vec![],
         };
-        Ok(Page {
-            relay: [5; 16],
+        let run = [5; 16];
+        Ok(Some(Page {
+            newest: Checkpoint { run, version },
             records: vec![record],
             more: true,
-        })
+        }))
     }
 
-    fn push(&mut self, _: &RelayId, _: &[Upload]) -> Result<Vec<Answer>> {
-        Ok(vec![])
+    fn push(&mut self, _: &Checkpoint, _: &[Upload]) -> Result<Option<Receipt>> {
+        Err(Error::Busy)
     }
+}
+
+/// Never knows what the device knows.
+struct Forgetful;
+
+impl Transport for Forgetful {
+    fn pull(&mut self, _: &Checkpoint, _: u64) -> Result<Option<Page>> {
+        Ok(None)
+    }
+
+    fn push(&mut self, _: &Checkpoint, _: &[Upload]) -> Result<Option<Receipt>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_relay_that_knows_nobody_is_an_error_and_a_good_one_still_works() -> Result {
+    let relay = &mut MemoryRelay::new()?;
+    let (db, tasks) = device(1)?;
+    tasks.add(&task("a"))?;
+    db.sync_with(relay)?;
+    for _ in 0..2 {
+        let result = db.sync_with(&mut Forgetful);
+        assert!(matches!(result, Err(Error::Relay(_))), "{result:?}");
+    }
+    let report = db.sync_with(relay)?;
+    assert_eq!((report.received, report.sent), (0, 0));
+    Ok(())
 }
 
 #[test]

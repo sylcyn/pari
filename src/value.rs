@@ -234,6 +234,10 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub fn number(&mut self) -> Result<u64, Error> {
+        self.array().map(u64::from_be_bytes)
+    }
+
     pub fn len(&mut self) -> Result<usize, Error> {
         usize::try_from(u32::from_be_bytes(self.array()?)).map_err(|_| Error::Damaged)
     }

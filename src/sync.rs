@@ -1,18 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::db::{ABOUT, Change, ChangeKind, Syncato};
+use crate::db::{ABOUT, Change, ChangeKind, Place, Syncato};
 use crate::error::Error;
 use crate::key::random;
 use crate::record::State;
 use crate::store::{Row, RowId, Rows};
 
-/// Names one set of stored records on a relay. See [`Transport`].
-pub type RelayId = [u8; 16];
+/// How far a relay has counted. Devices keep the highest one they know of and show it with every
+/// request, so that a relay which was restored from a backup is noticed. See [`Transport`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Random bytes that the relay chose when it started, before it gave out `version`.
+    pub run: [u8; 16],
+    /// The newest version that the relay has given out, or 0 for none.
+    pub version: u64,
+}
+
+/// Names what this device has compared with one relay. Another one means that everything has to be
+/// compared again.
+pub type Line = [u8; 16];
 
 /// How many records go up at once, and how many bytes unless a single record is larger.
-const BATCH_RECORDS: usize = 100;
-const BATCH_BYTES: usize = 1024 * 1024;
+pub const BATCH_RECORDS: usize = 100;
+pub const BATCH_BYTES: usize = 1024 * 1024;
 /// Every round delivers something, so this many only fail to finish if something is wrong.
 const MAX_ROUNDS: usize = 100;
 /// After this many rounds, fetch everything again in case this device has lost its place.
@@ -45,12 +56,21 @@ pub struct Upload {
 /// Records that are newer than a device has seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
-    /// The relay that they came from.
-    pub relay: RelayId,
+    /// How far the relay has counted. At least the last version in `records`.
+    pub newest: Checkpoint,
     /// The records, lowest version first.
     pub records: Vec<Download>,
     /// Whether there are more after these.
     pub more: bool,
+}
+
+/// What a relay did with all records of one request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// How far the relay has counted. At least the last version in `answers`.
+    pub newest: Checkpoint,
+    /// One for each record, in the same order.
+    pub answers: Vec<Answer>,
 }
 
 /// What a relay did with an [`Upload`].
@@ -76,20 +96,25 @@ pub enum Answer {
 /// - never let a version appear after a pull has shown a higher one. If two uploads could be saved
 ///   at once, give out versions and save the records under one lock.
 /// - keep a stored record through a crash
-/// - change its [`RelayId`] whenever it may have lost something, such as after its data was restored
-///   from a backup. Devices then compare everything again.
+/// - choose a new random `run` each time it starts, and whenever its data may have been set back while
+///   it was running. It must remember with which version each run began, but needs to keep only those
+///   in which it gave out a version.
+/// - answer `None` if it has not given out `known`: its newest version is lower, or that version
+///   belongs to another run. It has then lost something, such as when its data was restored from a
+///   backup, or it is another relay. The device compares everything again. Version 0 is always
+///   fine.
+/// - keep all of this apart for each set of records, if it has several. No two sets may share a
+///   `run`, or a device that moves from one to the other would not notice.
 pub trait Transport {
     /// Fetches records with a version above `since`. A page may stop early if it says that there
     /// are more.
-    fn pull(&mut self, since: u64) -> Result<Page, Error>;
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>, Error>;
 
-    /// Offers records to the relay named `relay`. Returns an answer for each, in the same order.
+    /// Offers records to the relay.
     ///
-    /// A relay with another name must answer [`Answer::Outdated`] to them all.
-    ///
-    /// There are at most 100 records, of 1 MiB together. A larger record comes alone. One can grow
-    /// past 1 MiB when devices add to different fields of it.
-    fn push(&mut self, relay: &RelayId, records: &[Upload]) -> Result<Vec<Answer>, Error>;
+    /// There are at most 100, of 1 MiB together. A larger record comes alone. One can grow past
+    /// 1 MiB when devices add to different fields of it.
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>, Error>;
 }
 
 /// What a sync did.
@@ -120,7 +145,7 @@ struct Progress {
 /// Where syncing stands with one row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mark {
-    relay: RelayId,
+    line: Line,
     /// The relay's version that this row contains.
     version: u64,
     /// Whether the row also contains something that the relay lacks.
@@ -131,10 +156,10 @@ impl Mark {
     /// Reads one that is damaged as if the row had never been synced, which is always safe.
     fn read(bytes: &[u8]) -> Self {
         let read = || {
-            let (relay, rest) = bytes.split_first_chunk()?;
+            let (line, rest) = bytes.split_first_chunk()?;
             let (version, rest) = rest.split_first_chunk()?;
             Some(Self {
-                relay: *relay,
+                line: *line,
                 version: u64::from_be_bytes(*version),
                 changed: rest != [0],
             })
@@ -157,16 +182,12 @@ impl Mark {
 
     fn write(self) -> Vec<u8> {
         let version = self.version.to_be_bytes();
-        [&self.relay[..], &version, &[u8::from(self.changed)]].concat()
+        [&self.line[..], &version, &[u8::from(self.changed)]].concat()
     }
 
-    /// The version of `relay` that this row contains, or 0.
-    fn version_on(&self, relay: &RelayId) -> u64 {
-        if self.relay == *relay {
-            self.version
-        } else {
-            0
-        }
+    /// The version that this row contains, or 0.
+    fn version_on(&self, line: &Line) -> u64 {
+        if self.line == *line { self.version } else { 0 }
     }
 }
 
@@ -191,12 +212,12 @@ impl Syncato {
             if round == START_OVER {
                 self.write(|rows| {
                     let mut about = self.about(rows)?;
-                    about.since = 0;
+                    about.start_over()?;
                     self.set_about(rows, &about)
                 })?;
             }
-            let (relay, all_read) = self.pull(transport, &mut report)?;
-            let all_sent = self.push(transport, &relay, &mut report)?;
+            let (place, all_read) = self.pull(transport, &mut report)?;
+            let all_sent = self.push(transport, &place, &mut report)?;
             if !all_read {
                 return Err(Error::UnknownFormat);
             }
@@ -214,85 +235,95 @@ impl Syncato {
         ))
     }
 
-    /// Returns the relay's name, and false if it has a record in a format that is not known here.
+    /// Returns the place reached, and false if it has a record in a format that is not known here.
     fn pull(
         &self,
         transport: &mut impl Transport,
         report: &mut Progress,
-    ) -> Result<(RelayId, bool), Error> {
+    ) -> Result<(Place, bool), Error> {
         while report.pages < MAX_PAGES {
             report.pages += 1;
             let place = self.place()?;
-            let mut page = transport.pull(place.1)?;
-            if page.relay != place.0 && place.1 > 0 {
-                // That was the place in another relay's list. Start at the front of this one's.
-                page = transport.pull(0)?;
-            }
-            let since = if page.relay == place.0 { place.1 } else { 0 };
+            let Some(page) = transport.pull(&place.known, place.since)? else {
+                if place.known.version == 0 {
+                    return Err(Error::relay("the relay does not accept a new device"));
+                }
+                self.write(|rows| {
+                    let mut about = self.about(rows)?;
+                    if about.place() == place {
+                        about.start_over()?;
+                        self.set_about(rows, &about)?;
+                    }
+                    Ok(())
+                })?;
+                continue;
+            };
             let versions = page.records.iter().map(|record| record.version);
-            let in_order = std::iter::once(since)
+            let in_order = std::iter::once(place.since)
                 .chain(versions)
-                .is_sorted_by(|a, b| a < b);
+                .is_sorted_by(|a, b| a < b)
+                && page
+                    .records
+                    .last()
+                    .is_none_or(|last| last.version <= page.newest.version);
             if !in_order || (page.more && page.records.is_empty()) {
                 return Err(Error::relay("the relay sent records in the wrong order"));
             }
-            let Some(all_read) = self.receive(&page, place, since, report)? else {
+            let Some((place, all_read)) = self.receive(&page, place, report)? else {
                 continue;
             };
             if !all_read || !page.more {
-                return Ok((page.relay, all_read));
+                return Ok((place, all_read));
             }
         }
         Err(Error::relay("the relay has too many records for one sync"))
     }
 
     /// Saves a page together with the place reached, so that neither is ever without the other.
-    /// Stops before a record in an unknown format and then returns false. Returns `None` if the place
+    /// Returns that place. Stops before a record in an unknown format and then returns false. Returns `None` if the place
     /// is no longer where the page was fetched from.
     fn receive(
         &self,
         page: &Page,
-        place: (RelayId, u64),
-        mut since: u64,
+        place: Place,
         report: &mut Progress,
-    ) -> Result<Option<bool>, Error> {
-        let (mut changes, mut all_read) = (Vec::new(), Some(true));
-        self.write(|rows| {
+    ) -> Result<Option<(Place, bool)>, Error> {
+        let (mut changes, mut all_read) = (Vec::new(), true);
+        let reached = self.write(|rows| {
             let mut about = self.about(rows)?;
-            if (about.relay, about.since) != place {
+            if about.place() != place {
                 // Another sync was faster, maybe with another relay, so this page may be old.
-                all_read = None;
-                return Ok(());
+                return Ok(None);
             }
             for record in &page.records {
-                match self.receive_one(rows, page.relay, record) {
+                match self.receive_one(rows, place.line, record) {
                     Ok(change) => changes.extend(change),
                     Err(Error::Damaged) => drop(report.damaged.insert(record.row)),
                     Err(Error::UnknownFormat) => {
-                        all_read = Some(false);
+                        all_read = false;
                         break;
                     }
                     Err(e) => return Err(e),
                 }
-                since = record.version;
+                about.since = record.version;
             }
-            if (page.relay, since) != place {
-                (about.relay, about.since) = (page.relay, since);
+            about.known = page.newest;
+            if about.place() != place {
                 self.set_about(rows, &about)?;
             }
-            Ok(())
+            Ok(Some(about.place()))
         })?;
         report.received += changes.len();
         for change in &changes {
             self.report(change);
         }
-        Ok(all_read)
+        Ok(reached.map(|place| (place, all_read)))
     }
 
     fn receive_one(
         &self,
         rows: &mut dyn Rows,
-        relay: RelayId,
+        line: Line,
         record: &Download,
     ) -> Result<Option<Change>, Error> {
         let id = &record.row;
@@ -303,13 +334,13 @@ impl Syncato {
         let mark = old
             .as_ref()
             .map_or(Mark::default(), |row| Mark::read(&row.mark));
-        if mark.version_on(&relay) >= record.version {
+        if mark.version_on(&line) >= record.version {
             return Ok(None);
         }
         let mark = |changed| {
             let version = record.version;
             Mark {
-                relay,
+                line,
                 version,
                 changed,
             }
@@ -379,37 +410,51 @@ impl Syncato {
         }))
     }
 
-    /// Offers everything that the relay lacks. Returns false if some of it was outdated, because
-    /// another device was faster.
+    /// Offers everything that the relay lacks. Returns false if that was not certain, because another
+    /// device or another sync was faster.
     fn push(
         &self,
         transport: &mut impl Transport,
-        relay: &RelayId,
+        reached: &Place,
         report: &mut Progress,
     ) -> Result<bool, Error> {
+        let line = &reached.line;
         let mut waiting = Vec::new();
-        self.read(|rows| {
+        let same = self.read(|rows| {
             rows.marks(&mut |id, mark| {
                 if id != ABOUT {
                     let mark = Mark::read(mark);
-                    if mark.changed || mark.relay != *relay {
+                    if mark.changed || mark.line != *line {
                         waiting.push(id);
                     }
                 }
                 Ok(())
-            })
+            })?;
+            let now = self.about(rows)?.place();
+            Ok((now.line, now.known) == (reached.line, reached.known))
         })?;
+        // Another sync, maybe with another relay, may have marked rows as sent there.
+        if !same {
+            return Ok(false);
+        }
         let mut all_sent = true;
         while !waiting.is_empty() {
-            let uploads = self.read(|rows| self.batch(rows, relay, &mut waiting, report))?;
+            let uploads = self.read(|rows| self.batch(rows, line, &mut waiting, report))?;
             if uploads.is_empty() {
                 continue;
             }
-            let answers = transport.push(relay, &uploads)?;
-            if answers.len() != uploads.len() {
-                return Err(Error::relay(
-                    "the relay answered for another number of records",
-                ));
+            let place = self.place()?;
+            if place.line != *line {
+                return Ok(false);
+            }
+            let Some(receipt) = transport.push(&place.known, &uploads)? else {
+                // The next round notices it too, and starts over.
+                return Ok(false);
+            };
+            let Receipt { newest, answers } = receipt;
+            let too_high = |answer| matches!(answer, &Answer::Stored(v) if v > newest.version);
+            if answers.len() != uploads.len() || answers.iter().any(too_high) {
+                return Err(Error::relay("the relay gave answers that do not fit"));
             }
             for (upload, answer) in uploads.iter().zip(&answers) {
                 match answer {
@@ -419,13 +464,22 @@ impl Syncato {
                 }
             }
             self.write(|rows| {
-                // After a sync with another relay, a mark for this one would hide where that is.
-                if self.about(rows)?.relay == *relay {
-                    for (upload, answer) in uploads.iter().zip(&answers) {
-                        if let Answer::Stored(version) = *answer {
-                            self.sent(rows, *relay, upload, version)?;
-                        }
+                let mut about = self.about(rows)?;
+                if about.line != place.line || about.known != place.known {
+                    // Another sync was faster, and the relay may have been restored since. Offering
+                    // these again is safe.
+                    all_sent = false;
+                    return Ok(());
+                }
+                for (upload, answer) in uploads.iter().zip(&answers) {
+                    if let Answer::Stored(version) = *answer {
+                        self.sent(rows, *line, upload, version)?;
+                        // Without this, nobody would notice that a backup lacks these.
+                        about.known = newest;
                     }
+                }
+                if about.known != place.known {
+                    self.set_about(rows, &about)?;
                 }
                 Ok(())
             })?;
@@ -437,7 +491,7 @@ impl Syncato {
     fn batch(
         &self,
         rows: &mut dyn Rows,
-        relay: &RelayId,
+        line: &Line,
         waiting: &mut Vec<RowId>,
         report: &mut Progress,
     ) -> Result<Vec<Upload>, Error> {
@@ -458,7 +512,7 @@ impl Syncato {
             }
             uploads.push(Upload {
                 row: id,
-                replaces: Mark::read(&row.mark).version_on(relay),
+                replaces: Mark::read(&row.mark).version_on(line),
                 data: row.data,
             });
         }
@@ -469,14 +523,14 @@ impl Syncato {
     fn sent(
         &self,
         rows: &mut dyn Rows,
-        relay: RelayId,
+        line: Line,
         upload: &Upload,
         version: u64,
     ) -> Result<(), Error> {
         let Some(row) = readable(rows.get(&upload.row))? else {
             return Ok(());
         };
-        if Mark::read(&row.mark).version_on(&relay) >= version {
+        if Mark::read(&row.mark).version_on(&line) >= version {
             return Ok(());
         }
         let Some(state) = readable(self.state(&upload.row, &row.data).map(Some))? else {
@@ -484,7 +538,7 @@ impl Syncato {
         };
         let changed = row.data != upload.data;
         let mark = Mark {
-            relay,
+            line,
             version,
             changed,
         }
@@ -523,35 +577,64 @@ fn kind(old: Option<&State>, new: &State) -> Option<ChangeKind> {
 #[derive(Clone, Debug)]
 pub struct MemoryRelay(pub(crate) Arc<Mutex<Relay>>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Relay {
-    pub id: RelayId,
+    /// Every start, with the first version that it could give out.
+    runs: Vec<Checkpoint>,
     last: u64,
     pub records: BTreeMap<RowId, (u64, Vec<u8>)>,
+}
+
+impl Relay {
+    pub fn start(&mut self) -> Result<(), Error> {
+        let (run, version) = (random()?, self.last + 1);
+        self.runs.retain(|run| run.version < version);
+        self.runs.push(Checkpoint { run, version });
+        Ok(())
+    }
+
+    fn run_of(&self, version: u64) -> [u8; 16] {
+        let mut runs = self.runs.iter().rev();
+        let run = runs.find(|run| run.version <= version);
+        run.map_or([0; 16], |run| run.run)
+    }
+
+    fn newest(&self) -> Checkpoint {
+        Checkpoint {
+            run: self.run_of(self.last),
+            version: self.last,
+        }
+    }
+
+    fn gave_out(&self, known: &Checkpoint) -> bool {
+        known.version == 0
+            || (known.version <= self.last && self.run_of(known.version) == known.run)
+    }
 }
 
 impl MemoryRelay {
     /// An empty relay.
     pub fn new() -> Result<Self, Error> {
-        Ok(Self(Arc::new(Mutex::new(Relay {
-            id: random()?,
-            last: 0,
-            records: BTreeMap::new(),
-        }))))
+        let mut relay = Relay::default();
+        relay.start()?;
+        Ok(Self(Arc::new(Mutex::new(relay))))
     }
 }
 
 impl Transport for MemoryRelay {
-    fn pull(&mut self, since: u64) -> Result<Page, Error> {
+    fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>, Error> {
         let relay = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !relay.gave_out(known) {
+            return Ok(None);
+        }
         let mut newer: Vec<_> = relay
             .records
             .iter()
             .filter(|(_, (version, _))| *version > since)
             .collect();
         newer.sort_unstable_by_key(|(_, (version, _))| *version);
-        Ok(Page {
-            relay: relay.id,
+        Ok(Some(Page {
+            newest: relay.newest(),
             more: newer.len() > BATCH_RECORDS,
             records: newer
                 .into_iter()
@@ -562,26 +645,26 @@ impl Transport for MemoryRelay {
                     data: data.clone(),
                 })
                 .collect(),
-        })
+        }))
     }
 
-    fn push(&mut self, id: &RelayId, records: &[Upload]) -> Result<Vec<Answer>, Error> {
+    fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>, Error> {
         let mut relay = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !relay.gave_out(known) {
+            return Ok(None);
+        }
         let accept = |upload: &Upload| {
-            let has = relay
-                .records
-                .get(&upload.row)
-                .map_or(0, |(version, _)| *version);
-            if relay.id != *id || has != upload.replaces {
+            let old = relay.records.get(&upload.row);
+            if old.map_or(0, |(version, _)| *version) != upload.replaces {
                 return Answer::Outdated;
             }
             relay.last += 1;
-            let version = relay.last;
-            relay
-                .records
-                .insert(upload.row, (version, upload.data.clone()));
-            Answer::Stored(version)
+            let record = (relay.last, upload.data.clone());
+            relay.records.insert(upload.row, record);
+            Answer::Stored(relay.last)
         };
-        Ok(records.iter().map(accept).collect())
+        let answers = records.iter().map(accept).collect();
+        let newest = relay.newest();
+        Ok(Some(Receipt { newest, answers }))
     }
 }

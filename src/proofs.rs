@@ -1,4 +1,4 @@
-//! Machine-checked proofs. Run them with `cargo kani`. An ordinary build leaves them out.
+//! Machine-checked proofs. Run them with `cargo kani --lib`. An ordinary build leaves them out.
 //!
 //! A merge keeps, field by field, the edit that wins over all others. These proofs show that the
 //! edits of a field always have one winner, for every time, device, number and mix of types. So the
