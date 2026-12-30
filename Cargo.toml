@@ -30,6 +30,7 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+prova = "0.2.1"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 
 [[bin]]

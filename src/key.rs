@@ -15,6 +15,12 @@ const BUCKET: usize = 256;
 
 pub fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut out = [0u8; N];
+    #[cfg(test)]
+    if let Some(mut random) = crate::id::TEST_RANDOM.get() {
+        random.fill_bytes(&mut out);
+        crate::id::TEST_RANDOM.set(Some(random));
+        return Ok(out);
+    }
     getrandom::fill(&mut out).map_err(|_| Error::NoRandomNumbers)?;
     Ok(out)
 }

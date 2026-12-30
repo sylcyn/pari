@@ -1,19 +1,26 @@
 //! Random devices, clocks and failures. Whatever happens, no edit may be lost and all devices must
 //! end up with the same records.
+//!
+//! Prova makes every choice. When a run fails, it looks for the shortest one that still fails, and the
+//! test prints its steps.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use prova::{Config, Rng64, Tape, check_tape};
 
 use crate::db::{ABOUT, Collection, Pari};
 use crate::error::Error;
-use crate::id::{Id, TEST_CLOCK};
+use crate::id::{Id, TEST_CLOCK, TEST_RANDOM};
 use crate::key::Key;
 use crate::record::{Cell, State};
 use crate::store::{MemoryStore, RowId, Store, Work};
 use crate::sync::{Checkpoint, MemoryRelay, Page, Receipt, Relay, Transport, Upload};
 
-const RUNS: u64 = 400;
-const STEPS: u64 = 70;
+const RUNS: usize = 400;
+const LENGTH: u64 = 70;
 const THREADS: usize = 8;
 
 crate::record! {
@@ -21,34 +28,62 @@ crate::record! {
     struct Task in "tasks" { title: String, done: bool, priority: i64 }
 }
 
-struct Random(u64);
+thread_local! {
+    /// Where the choices of the current run come from.
+    static TAPE: RefCell<Tape> = const { RefCell::new(Tape::random(0)) };
+    /// What the current run has done.
+    static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
 
-impl Random {
-    fn below(&mut self, end: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % end
-    }
+/// Lends a tape to the run, and gives it back after a panic too.
+struct Lent<'a>(&'a mut Tape);
 
-    fn one_in(&mut self, chances: u64) -> bool {
-        self.below(chances) == 0
+impl<'a> Lent<'a> {
+    fn new(tape: &'a mut Tape) -> Self {
+        TAPE.with_borrow_mut(|lent| std::mem::swap(lent, tape));
+        Self(tape)
     }
+}
 
-    fn fork(&mut self) -> Self {
-        Self(self.below(u64::MAX) | 1)
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        TAPE.with_borrow_mut(|lent| std::mem::swap(lent, self.0));
     }
+}
+
+/// A number below `end`, or `None` when the tape has run out and the run should end.
+fn choose(end: u64) -> Option<u64> {
+    TAPE.with_borrow_mut(|tape| tape.draw_u64(end - 1))
+}
+
+/// Prova tries lower numbers first, so 0 should be the simplest choice.
+fn below(end: u64) -> u64 {
+    choose(end).unwrap_or(0)
+}
+
+fn one_in(chances: u64) -> bool {
+    below(chances) == chances - 1
+}
+
+fn note(step: impl Into<String>) {
+    STEPS.with_borrow_mut(|steps| steps.push(step.into()));
 }
 
 /// A disk that outlives the database that uses it, and sometimes cannot save.
 #[derive(Clone)]
 struct Disk {
     rows: Arc<Mutex<MemoryStore>>,
-    failing: Arc<Mutex<Option<Random>>>,
+    failing: Arc<AtomicBool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Disk {
+    fn fail(&self, sometimes: bool) {
+        self.failing.store(sometimes, Ordering::Relaxed);
+    }
 }
 
 impl Store for Disk {
@@ -57,10 +92,11 @@ impl Store for Disk {
     }
 
     fn write(&mut self, work: Work<'_>) -> Result<(), Error> {
-        let fails = lock(&self.failing).as_mut().is_some_and(|r| r.one_in(25));
+        let fails = self.failing.load(Ordering::Relaxed) && one_in(25);
         lock(&self.rows).write(&mut |rows| {
             work(rows)?;
             if fails {
+                note("  the disk is full");
                 return Err(Error::store("the disk is full"));
             }
             Ok(())
@@ -125,10 +161,11 @@ impl Device {
         })
     }
 
-    fn edit_something(&self, ids: &mut Vec<Id>, random: &mut Random) -> Result<(), Error> {
+    fn edit_something(&self, ids: &mut Vec<Id>) -> Result<(), Error> {
         let tasks = self.tasks();
-        let number = random.below(1000).cast_signed();
-        if ids.is_empty() || random.one_in(4) {
+        let number = below(1000).cast_signed();
+        if ids.is_empty() || one_in(4) {
+            note(format!("  adds record {}", ids.len()));
             ids.push(tasks.add(&Task {
                 title: number.to_string(),
                 done: false,
@@ -136,15 +173,17 @@ impl Device {
             })?);
             return Ok(());
         }
-        let at = random.below(ids.len() as u64);
+        let at = below(ids.len() as u64);
         let id = ids[usize::try_from(at).unwrap_or(0)];
-        match random.below(16) {
-            0..6 => tasks.update(id, |t| t.priority = number),
-            6..10 => tasks.update(id, |t| t.done = !t.done),
-            10..12 => tasks.trash(id),
-            12..15 => tasks.restore(id),
-            _ => tasks.delete_forever(id),
-        }
+        let (what, done) = match below(16) {
+            0..6 => ("prioritises", tasks.update(id, |t| t.priority = number)),
+            6..10 => ("ticks", tasks.update(id, |t| t.done = !t.done)),
+            10..12 => ("trashes", tasks.trash(id)),
+            12..15 => ("restores", tasks.restore(id)),
+            _ => ("deletes", tasks.delete_forever(id)),
+        };
+        note(format!("  {what} record {at}"));
+        done
     }
 }
 
@@ -186,13 +225,13 @@ impl TestRelay for MemoryRelay {
 /// Loses requests and answers, and lets other things happen while it waits for the relay.
 struct Network<'a, R> {
     relay: R,
-    random: Random,
     meanwhile: &'a mut dyn FnMut(),
 }
 
 impl<R> Network<'_, R> {
-    fn may_fail(&mut self) -> Result<(), Error> {
-        if self.random.one_in(12) {
+    fn may_fail() -> Result<(), Error> {
+        if one_in(12) {
+            note("  the connection is lost");
             return Err(Error::relay("the connection was lost"));
         }
         Ok(())
@@ -201,7 +240,7 @@ impl<R> Network<'_, R> {
 
 impl<R: Transport> Transport for Network<'_, R> {
     fn pull(&mut self, known: &Checkpoint, since: u64) -> Result<Option<Page>, Error> {
-        self.may_fail()?;
+        Self::may_fail()?;
         let mut page = self.relay.pull(known, since)?;
         // Short pages, so that a failure can come between two of them.
         if let Some(page) = page.as_mut().filter(|page| page.records.len() > 3) {
@@ -209,15 +248,15 @@ impl<R: Transport> Transport for Network<'_, R> {
             page.more = true;
         }
         (self.meanwhile)();
-        self.may_fail()?;
+        Self::may_fail()?;
         Ok(page)
     }
 
     fn push(&mut self, known: &Checkpoint, records: &[Upload]) -> Result<Option<Receipt>, Error> {
-        self.may_fail()?;
+        Self::may_fail()?;
         let receipt = self.relay.push(known, records)?;
         (self.meanwhile)();
-        self.may_fail()?;
+        Self::may_fail()?;
         Ok(receipt)
     }
 }
@@ -256,58 +295,89 @@ impl Truth {
     }
 }
 
-fn three_devices(random: &mut Random) -> Result<Vec<Device>, Error> {
+fn three_devices() -> Result<Vec<Device>, Error> {
     // Leaving out the encryption must not change anything else.
-    let key = if random.one_in(3) {
+    let key = if one_in(3) {
         Key::none()
     } else {
         Key::from_bytes([1; 32])?
     };
     let mut devices = Vec::new();
-    for skew in [0, random.below(50), random.below(100_000)] {
+    for skew in [0, below(50), below(100_000)] {
         let disk = Disk {
             rows: Arc::default(),
             failing: Arc::default(),
         };
         devices.push(Device::start(&key, disk, skew)?);
-        *lock(&devices[devices.len() - 1].disk.failing) = Some(random.fork());
+        devices[devices.len() - 1].disk.fail(true);
     }
     Ok(devices)
 }
 
-fn run<R: TestRelay>(seed: u64, relay: &R, count: &mut [u64; 5]) -> Result<(), Error> {
-    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut devices = three_devices(&mut random)?;
+/// Restarts a device, or starts it from a copy of another one's file, device ID included.
+fn restart(devices: &mut [Device], at: usize) -> Result<(), Error> {
+    let from = if one_in(3) { (at + 1) % 3 } else { at };
+    note(format!(
+        "device {at} restarts with the file of device {from}"
+    ));
+    devices[at].disk.fail(false);
+    if from != at {
+        let rows = lock(&devices[from].disk.rows).clone();
+        let gone = devices[at].states()?;
+        *lock(&devices[at].disk.rows) = rows;
+        // The replaced file may have held the only copy of an edit, so put those back.
+        let db = &devices[at].db;
+        for (row, state) in gone {
+            db.write(|rows| restore(db, rows, &row, &state))?;
+        }
+    }
+    let old = &devices[at];
+    devices[at] = Device::start(&old.key, old.disk.clone(), old.skew)?;
+    devices[at].disk.fail(true);
+    Ok(())
+}
+
+fn run<R: TestRelay>(relay: &R, count: &mut [u64; 5]) -> Result<(), Error> {
+    let mut devices = three_devices()?;
     let mut backup = relay.backup()?;
     let (mut truth, mut ids) = (Truth::default(), Vec::new());
     let mut delivered = Delivered::new();
 
-    for step in 0..STEPS {
-        let at = usize::try_from(random.below(3)).unwrap_or(0);
+    for step in 0..LENGTH {
+        let Some(at) = choose(3) else { break };
+        let at = usize::try_from(at).unwrap_or(0);
         TEST_CLOCK.set(Some(1000 + step * 3 + devices[at].skew));
-        match random.below(20) {
+        match below(20) {
             0..9 => {
-                expected(devices[at].edit_something(&mut ids, &mut random))?;
+                note(format!("device {at} is used:"));
+                expected(devices[at].edit_something(&mut ids))?;
             }
             9..17 => {
                 let (device, other) = (&devices[at], &devices[(at + 1) % 3]);
+                note(format!("device {at} syncs. Meanwhile:"));
                 let before = device.states()?;
-                let mut chance = random.fork();
                 let mut failed = Ok(());
                 let mut replaced = false;
                 let mut meanwhile = || {
-                    if chance.one_in(12) {
+                    if one_in(12) {
+                        note("  the relay is set back to its backup");
                         if let Err(e) = relay.restore(&backup) {
                             failed = Err(e);
                         }
                         delivered.clear();
                         replaced = true;
                     }
-                    for _ in 0..chance.below(4) {
-                        let done = match chance.below(4) {
-                            0 => device.edit_something(&mut ids, &mut chance),
-                            1 => sync(other, relay, &mut delivered),
-                            2 => sync(device, relay, &mut delivered),
+                    for _ in 0..below(4) {
+                        let done = match below(4) {
+                            0 => device.edit_something(&mut ids),
+                            1 => {
+                                note(format!("  device {} syncs", (at + 1) % 3));
+                                sync(other, relay, &mut delivered)
+                            }
+                            2 => {
+                                note("  it syncs a second time");
+                                sync(device, relay, &mut delivered)
+                            }
                             _ => continue,
                         };
                         count[0] += 1;
@@ -318,7 +388,6 @@ fn run<R: TestRelay>(seed: u64, relay: &R, count: &mut [u64; 5]) -> Result<(), E
                 };
                 let result = device.db.sync_with(&mut Network {
                     relay: relay.clone(),
-                    random: random.fork(),
                     meanwhile: &mut meanwhile,
                 });
                 failed?;
@@ -332,31 +401,23 @@ fn run<R: TestRelay>(seed: u64, relay: &R, count: &mut [u64; 5]) -> Result<(), E
                 }
             }
             17 => {
-                // Restart, or start from a copy of another device's file, device ID included.
-                let from = if random.one_in(3) { (at + 1) % 3 } else { at };
-                let failing = lock(&devices[at].disk.failing).take();
-                if from != at {
-                    let rows = lock(&devices[from].disk.rows).clone();
-                    let gone = devices[at].states()?;
-                    *lock(&devices[at].disk.rows) = rows;
-                    // The replaced file may have held the only copy of an edit, so put those back.
-                    let db = &devices[at].db;
-                    for (row, state) in gone {
-                        db.write(|rows| restore(db, rows, &row, &state))?;
-                    }
-                }
-                let old = &devices[at];
-                devices[at] = Device::start(&old.key, old.disk.clone(), old.skew)?;
-                *lock(&devices[at].disk.failing) = failing;
+                restart(&mut devices, at)?;
                 count[3] += 1;
             }
-            18 if random.one_in(3) => backup = relay.backup()?,
-            19 if random.one_in(4) => {
+            18 if one_in(3) => {
+                note("the relay is backed up");
+                backup = relay.backup()?;
+            }
+            19 if one_in(4) => {
+                note("the relay is set back to its backup");
                 relay.restore(&backup)?;
                 delivered.clear();
                 count[4] += 1;
             }
-            _ if random.one_in(2) => relay.start()?,
+            _ if one_in(2) => {
+                note("the relay restarts");
+                relay.start()?;
+            }
             _ => {}
         }
         for device in &devices {
@@ -366,14 +427,14 @@ fn run<R: TestRelay>(seed: u64, relay: &R, count: &mut [u64; 5]) -> Result<(), E
     }
 
     for device in &devices {
-        *lock(&device.disk.failing) = None;
+        device.disk.fail(false);
     }
     for _ in 0..2 {
         for device in &devices {
             device.db.sync_with(&mut relay.clone())?;
         }
     }
-    check_end(seed, &devices, relay, &truth)
+    check_end(&devices, relay, &truth)
 }
 
 /// Everything that finished syncs promised to have brought to the relay.
@@ -427,15 +488,10 @@ fn check_delivered(
     Ok(())
 }
 
-fn check_end(
-    seed: u64,
-    devices: &[Device],
-    relay: &impl TestRelay,
-    truth: &Truth,
-) -> Result<(), Error> {
+fn check_end(devices: &[Device], relay: &impl TestRelay, truth: &Truth) -> Result<(), Error> {
     let first = devices[0].states()?;
     for device in devices {
-        assert_eq!(device.states()?, first, "the devices differ in run {seed}");
+        assert_eq!(device.states()?, first, "the devices differ");
         let report = device.db.sync_with(&mut relay.clone())?;
         assert_eq!((report.received, report.sent, report.damaged), (0, 0, 0));
         let shown = device.tasks().query().to_vec()?;
@@ -443,41 +499,47 @@ fn check_end(
             .into_iter()
             .map(|t| (t.id(), t.into_inner()))
             .collect();
-        assert_eq!(
-            *lock(&device.screen),
-            shown,
-            "a hook missed a change in run {seed}"
-        );
+        assert_eq!(*lock(&device.screen), shown, "a hook missed a change");
     }
     assert_eq!(relay.data()?.len(), first.len());
     let mut kept = Truth::default();
     kept.learn(first);
-    assert_eq!(
-        kept.deleted, truth.deleted,
-        "a deleted record is back in run {seed}"
-    );
+    assert_eq!(kept.deleted, truth.deleted, "a deleted record is back");
     let mut best = truth.edits.clone();
     best.retain(|(row, _), _| !truth.deleted.contains(row));
-    assert_eq!(kept.edits, best, "an edit was lost in run {seed}");
+    assert_eq!(kept.edits, best, "an edit was lost");
     Ok(())
 }
 
 /// Does many random runs, each with a relay from `new`.
 pub(crate) fn simulate<R: TestRelay>(
-    runs: u64,
+    runs: usize,
     new: impl Fn() -> Result<R, Error> + Sync,
 ) -> Result<(), Error> {
     let mut count = [0; 5];
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..THREADS)
-            .map(|first| {
+        let threads: Vec<_> = (0..THREADS as u64)
+            .map(|seed| {
                 let new = &new;
                 scope.spawn(move || {
                     let mut count = [0; 5];
-                    let mut seeds = (1..=runs).skip(first).step_by(THREADS);
-                    seeds
-                        .try_for_each(|seed| run(seed, &new()?, &mut count))
-                        .map(|()| count)
+                    let config = Config::default()
+                        .seed(seed)
+                        .cases(runs / THREADS)
+                        .max_shrink_steps(2000);
+                    let result = check_tape(config, |tape| {
+                        STEPS.with_borrow_mut(Vec::clear);
+                        TEST_RANDOM.set(Some(Rng64::seeded(1)));
+                        let _lent = Lent::new(tape);
+                        let result = new().and_then(|relay| run(&relay, &mut count));
+                        result.map_err(|e| e.to_string())
+                    });
+                    result.map(|_| count).map_err(|failure| {
+                        // The last run was the shortest that fails.
+                        let steps = STEPS.with_borrow(|steps| steps.join("\n"));
+                        eprintln!("{failure}\n{steps}\n");
+                        Error::store("a run failed")
+                    })
                 })
             })
             .collect();
@@ -495,7 +557,10 @@ pub(crate) fn simulate<R: TestRelay>(
         "{runs} runs: {finished} syncs, {failed} failed ones, {meanwhile} interruptions, \
          {restarts} restarts, {restores} relays restored from a backup"
     );
-    assert!(count.iter().all(|count| *count > runs / 2), "{count:?}");
+    assert!(
+        count.iter().all(|count| *count > runs as u64 / 2),
+        "{count:?}"
+    );
     Ok(())
 }
 

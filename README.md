@@ -350,7 +350,8 @@ Set `default-features = false` to build without SQLite and C code. This leaves o
 
 `cargo test --features relay` includes a simulation of three devices with wrong clocks, lost
 connections, failing disks and a relay restored from an old backup. It runs with the storage of the real
-relay too. After every run all devices must have the same records, with no edit lost. Other tests cut the
+relay too. After every run all devices must have the same records, with no edit lost. If a run fails,
+[Prova](https://github.com/sylcyn/prova) shortens it to the few steps that matter. Other tests cut the
 connection at many points while a device joins, replaces the key or is recovered.
 
 [Kani](https://github.com/model-checking/kani) proves that two edits of a field always have one winner,

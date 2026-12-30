@@ -17,21 +17,32 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// Replaces the clock on this thread.
     pub static TEST_CLOCK: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+    /// Replaces the random numbers on this thread, so that a test can be repeated exactly.
+    pub static TEST_RANDOM: core::cell::Cell<Option<prova::Rng64>> =
+        const { core::cell::Cell::new(None) };
 }
 
 impl Id {
     /// Six bytes of time, then ten random ones.
     pub(crate) fn new() -> Result<Self, Error> {
         let now = now_ms();
+        // What other threads add must not change a test that is repeated.
+        #[cfg(test)]
+        if TEST_RANDOM.get().is_some() {
+            return Self::at(now);
+        }
         // Records added within the same millisecond keep their order.
         let last = LAST
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 Some(now.max(last.saturating_add(1)))
             })
             .unwrap_or(now);
-        let time = now.max(last.saturating_add(1)).to_be_bytes();
+        Self::at(now.max(last.saturating_add(1)))
+    }
+
+    fn at(time: u64) -> Result<Self, Error> {
         let mut id = random::<16>()?;
-        id[..6].copy_from_slice(&time[2..]);
+        id[..6].copy_from_slice(&time.to_be_bytes()[2..]);
         Ok(Self(id))
     }
 
