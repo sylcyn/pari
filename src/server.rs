@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use crate::channel::{Channel, PublicKey, SecretKey, new_keys};
+use crate::channel::{Channel, MAX_MESSAGE, PublicKey, SecretKey, new_keys};
 use crate::error::Error;
 use crate::id::now_ms;
-use crate::key::random;
+use crate::key::{Key, Secrets, random};
 use crate::relay::{Link, MAX_UPLOAD};
 use crate::sqlite::{Kind, new_file, open};
 use crate::sync::{
-    Answer, BATCH_BYTES, BATCH_RECORDS, Checkpoint, Download, Page, Receipt, Upload,
+    Answer, BATCH_BYTES, BATCH_RECORDS, Checkpoint, Download, MAX_PAGES, Page, Receipt, Upload,
 };
-use crate::wire::{List, Order, Request, write_reply, write_welcome};
+use crate::wire::{List, Order, Request, UNKNOWN_REQUEST, write_reply, write_welcome};
 
 /// `records` has row IDs because SQLite would otherwise use a whole page for each record above 1,000
 /// bytes. `last` is the newest version, and `runs` holds every start with the first version that it could
@@ -42,9 +42,11 @@ CREATE TABLE records (space INTEGER NOT NULL REFERENCES spaces (id), row BLOB NO
     version INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (space, row));
 CREATE UNIQUE INDEX record_versions ON records (space, version);",
 };
-/// Keeps a device from filling the disk. Every record counts for a little more than its size.
+/// Keeps a device from filling the disk. Every record counts for more than its size, so that a space full
+/// of empty ones still fits in one sync.
 const MAX_SPACE_BYTES: usize = 1024 * 1024 * 1024;
-const RECORD_COST: usize = 100;
+const RECORD_COST: usize = 1100;
+const _: () = assert!(MAX_SPACE_BYTES / RECORD_COST / BATCH_RECORDS < MAX_PAGES / 2);
 /// How long a device may stay connected without asking for anything.
 const IDLE: Duration = Duration::from_secs(60);
 /// Callers that have not proved who they are, and connections of one device. When a new caller is one
@@ -58,6 +60,8 @@ const INVITE_TIME: Duration = Duration::from_mins(10);
 const MAX_INVITES: usize = 8;
 /// What devices tell each other through the relay when one joins or is recovered.
 const MAX_NOTE: usize = 1024;
+/// The largest message of a caller that is not a device yet.
+const MAX_GUEST_MESSAGE: usize = 4096;
 
 /// A relay that keeps its records in one file and serves devices over the network. The program
 /// `syncato-relay` is made of it.
@@ -82,12 +86,14 @@ struct Invite {
     answer: Vec<u8>,
 }
 
-/// What a device may do besides syncing.
+/// What a device may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rights {
-    /// Add and remove devices of its space, replace the key and set the recovery code.
+    /// Sync, add and remove devices of its space, replace the key and set the recovery code.
     Manage,
-    /// Nothing. For a program that you trust less, such as a server that has no key.
+    /// Receive records, and send unencrypted ones. For a program that you trust less, such as a server
+    /// that has no key. The relay refuses encrypted records from it, and keeps those that it has.
     SyncOnly,
 }
 
@@ -301,13 +307,29 @@ impl RelayServer {
         let report = |error: &Error| {
             if !matches!(
                 error,
-                Error::NotAllowed | Error::NameTaken | Error::Expired | Error::InvalidCode
+                Error::NotAllowed
+                    | Error::NameTaken
+                    | Error::Expired
+                    | Error::InvalidCode
+                    | Error::InvalidName(_)
+                    | Error::TooLarge
+                    | Error::TooManyDevices
             ) {
                 on_error(error);
             }
         };
+        let max = match space_of(&self.lock(), &device) {
+            Ok(_) => MAX_MESSAGE,
+            Err(_) => MAX_GUEST_MESSAGE,
+        };
         loop {
-            let request = Request::read(&channel.receive(IDLE)?)?;
+            let request = match Request::read(&channel.receive(IDLE, max)?) {
+                Err(Error::UnknownFormat) => {
+                    channel.send(UNKNOWN_REQUEST)?;
+                    continue;
+                }
+                request => request?,
+            };
             let (reply, removed) = match request {
                 Request::Pull(known, since) => {
                     let page = self.pull(&device, &known, since).inspect_err(report);
@@ -399,6 +421,13 @@ impl RelayServer {
                 Order::Remove(name) => {
                     let removed = remove(tx, space, &name)?;
                     return Ok(list(removed.then(Vec::new)));
+                }
+                Order::Alone => {
+                    let others = "DELETE FROM devices WHERE space = ?1 AND key <> ?2";
+                    tx.execute(others, params![space, caller])?;
+                    let codes = "DELETE FROM recovery WHERE space = ?1 AND setter <> ?2";
+                    tx.execute(codes, params![space, caller])?;
+                    lock(&self.0.invites).retain(|invite| invite.space != space);
                 }
                 Order::Replace(key) => {
                     replace(tx, space, caller, &key)?;
@@ -514,9 +543,11 @@ impl RelayServer {
             let Some(before) = newest(tx, space, known)? else {
                 return Ok(None);
             };
+            let manages = manager(tx, device).is_ok();
+            let open = (!manages).then(|| Secrets::new(&Key::none()));
             let answers = records
                 .iter()
-                .map(|record| put(tx, space, record))
+                .map(|record| put(tx, space, record, open.as_ref()))
                 .collect::<Result<_, _>>()?;
             // What was just stored is newer than anything that `known` could be compared with.
             let newest = newest(tx, space, &Checkpoint::default())?.unwrap_or(before);
@@ -544,13 +575,16 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     // These join letters and pictures, so names may need them. Alone they are invisible.
     let joiner = |c| matches!(c, '\u{200c}' | '\u{200d}');
     let visible = name.contains(|c: char| !c.is_whitespace() && !joiner(c));
+    let trimmed = name.trim() == name;
     // Others that nobody sees could turn the text around.
     let hidden = |c: char| {
         c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'
+                | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
     };
-    let fine = visible && name.len() <= MAX_NAME && !name.contains(hidden);
+    let fine = visible && trimmed && name.len() <= MAX_NAME && !name.contains(hidden);
     fine.then_some(())
         .ok_or_else(|| Error::InvalidName(name.to_owned()))
 }
@@ -567,7 +601,7 @@ fn admit(
     let sql = "SELECT count(*) FROM devices WHERE space = ?1 AND key <> ?2";
     let others = tx.query_row(sql, params![space, key], |row| row.get::<_, usize>(0))?;
     if others >= MAX_DEVICES {
-        return Err(Error::relay("the space has too many devices"));
+        return Err(Error::TooManyDevices);
     }
     tx.execute(
         "INSERT INTO devices (key, space, name, manages) VALUES (?1, ?2, ?3, ?4)
@@ -623,8 +657,10 @@ fn recover(tx: &Transaction<'_>, caller: &PublicKey, order: &Order) -> Result<Ve
     };
     let sql = "UPDATE recovery SET setter = ?2 WHERE space = ?1";
     tx.execute(sql, params![space, device])?;
-    // The new phone may well have the name of the lost one.
-    remove(tx, space, name)?;
+    // The new phone may well have the name of the lost one. If it is there already, it only asks again.
+    if space_of(tx, device).is_err() {
+        remove(tx, space, name)?;
+    }
     admit(tx, space, device, name, Rights::Manage)?;
     Ok(Vec::new())
 }
@@ -684,8 +720,14 @@ fn newest(conn: &Connection, space: i64, known: &Checkpoint) -> Result<Option<Ch
     Ok(Some(Checkpoint { run, version }))
 }
 
-/// Stores a record if it replaces the version that is there.
-fn put(tx: &Transaction<'_>, space: i64, record: &Upload) -> Result<Answer, Error> {
+/// Stores a record if it replaces the version that is there. `open` is for a device that may only send
+/// unencrypted records. Anyone can tell those by their checksum, which needs no key.
+fn put(
+    tx: &Transaction<'_>,
+    space: i64,
+    record: &Upload,
+    open: Option<&Secrets>,
+) -> Result<Answer, Error> {
     let old: Option<(u64, usize)> = tx
         .query_row(
             "SELECT version, length(data) FROM records WHERE space = ?1 AND row = ?2",
@@ -695,6 +737,18 @@ fn put(tx: &Transaction<'_>, space: i64, record: &Upload) -> Result<Answer, Erro
         .optional()?;
     if old.map_or(0, |(version, _)| version) != record.replaces {
         return Ok(Answer::Outdated);
+    }
+    if let Some(open) = open {
+        let sql = "SELECT data FROM records WHERE space = ?1 AND row = ?2";
+        let old = tx.query_row(sql, params![space, record.row], |row| row.get(0));
+        let old: Option<Vec<u8>> = old.optional()?;
+        if [old.as_ref(), Some(&record.data)]
+            .into_iter()
+            .flatten()
+            .any(|data| open.open(&record.row, data).is_err())
+        {
+            return Ok(Answer::Refused);
+        }
     }
     // A larger one would not fit in an answer, and no other device could go past it.
     if record.data.len() > MAX_UPLOAD {
@@ -882,7 +936,7 @@ mod tests {
         assert_eq!(stored, [Answer::Stored(1), Answer::Stored(2)]);
         let bytes = "SELECT bytes FROM spaces";
         let bytes = |relay: &Local| relay.0.lock().query_row(bytes, [], |row| row.get(0));
-        assert_eq!(bytes(relay), Ok(700));
+        assert_eq!(bytes(relay), Ok(500 + 2 * RECORD_COST));
 
         let full = "UPDATE spaces SET bytes = ?1";
         relay.0.lock().execute(full, [MAX_SPACE_BYTES])?;
@@ -890,6 +944,43 @@ mod tests {
         let answers = [Answer::Refused, Answer::Refused, Answer::Stored(3)];
         assert_eq!(offer(relay, &more)?, answers);
         assert_eq!(bytes(relay), Ok(MAX_SPACE_BYTES - 100));
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_without_a_key_cannot_touch_encrypted_records() -> Result<(), Error> {
+        let mut phone = local()?;
+        let gallery = [3; 32];
+        let space = space_of(&phone.0.lock(), &phone.1)?;
+        phone
+            .0
+            .write(|tx| admit(tx, space, &gallery, "gallery", Rights::SyncOnly))?;
+        let mut gallery = Local(phone.0.clone(), gallery);
+        let (own, none) = (Secrets::new(&Key::generate()?), Secrets::new(&Key::none()));
+        let upload = |secrets: &Secrets, row, replaces, text: &[u8]| {
+            let (row, data) = ([row; 16], secrets.seal(&[row; 16], text)?);
+            Ok::<_, Error>(Upload {
+                row,
+                replaces,
+                data,
+            })
+        };
+        let from_phone = [upload(&own, 1, 0, b"note")?, upload(&none, 2, 0, b"photo")?];
+        offer(&mut phone, &from_phone)?;
+        let tried = [
+            upload(&none, 1, 1, b"")?,
+            upload(&own, 2, 2, b"photo")?,
+            upload(&own, 3, 0, b"note")?,
+            upload(&none, 2, 2, b"photo 2")?,
+            upload(&none, 4, 0, b"photo 3")?,
+        ];
+        let refused = [Answer::Refused; 3];
+        let answers = offer(&mut gallery, &tried)?;
+        assert_eq!(answers[..3], refused);
+        assert_eq!(answers[3..], [Answer::Stored(3), Answer::Stored(4)]);
+        assert_eq!(phone.data()?[&[1; 16]], from_phone[0].data);
+        // The phone may replace anything.
+        assert_eq!(offer(&mut phone, &tried[..1])?, [Answer::Stored(5)]);
         Ok(())
     }
 
@@ -974,7 +1065,7 @@ mod tests {
         server.obey(&phone, Order::Invite(guest))?;
         server.obey(&phone, Order::SetRecovery(holder, vec![7]))?;
 
-        let manage: [fn() -> Order; 9] = [
+        let manage: [fn() -> Order; 10] = [
             || Order::Devices,
             || Order::Remove("phone".into()),
             || Order::Replace([9; 32]),
@@ -989,6 +1080,7 @@ mod tests {
             || Order::Deny([1; 32]),
             || Order::HasRecovery,
             || Order::SetRecovery([9; 32], vec![1]),
+            || Order::Alone,
         ];
         for caller in [guest, holder, server_only, stranger] {
             for order in manage {
@@ -1017,6 +1109,14 @@ mod tests {
                 assert!(matches!(result, Err(Error::Expired)), "{result:?}");
             }
         }
+        // The answer may get lost, so doing it twice must be the same as once.
+        for _ in 0..2 {
+            server.obey(&holder, Order::Recover([6; 32], "tablet".into()))?;
+            assert!(server.knows(&holder)? && server.knows(&[6; 32])?);
+        }
+        assert!(server.remove_device("todo", "tablet")?);
+        assert!(!server.knows(&holder)?);
+        server.obey(&phone, Order::SetRecovery(holder, vec![7]))?;
         // Another space of the same relay cannot meddle either.
         server.obey(&guest, Order::Ask(vec![5]))?;
         for order in [Order::Request(guest), manage[5]()] {
@@ -1031,6 +1131,18 @@ mod tests {
             assert!(server.knows(&known)?);
         }
         assert!(!server.knows(&stranger)?);
+
+        // A code that another device has set goes with that device.
+        server.obey(&phone, Order::Alone)?;
+        for gone in [guest, server_only] {
+            assert!(!server.knows(&gone)?);
+        }
+        assert!(server.knows(&phone)? && server.knows(&holder)? && server.knows(&other)?);
+        server.write(|tx| admit(tx, space, &server_only, "thief", Rights::Manage))?;
+        server.obey(&server_only, Order::SetRecovery(holder, vec![7]))?;
+        server.obey(&phone, Order::Alone)?;
+        assert!(!server.knows(&holder)?);
+        server.obey(&phone, Order::Invite(guest))?;
 
         // Replacing the space shuts out everyone who had anything to do with the old one.
         server.obey(&phone, Order::Replace([8; 32]))?;
@@ -1085,7 +1197,7 @@ mod tests {
         for n in 1..MAX_DEVICES {
             add(&n.to_string())?;
         }
-        assert!(add("one more").is_err());
+        assert!(matches!(add("one more"), Err(Error::TooManyDevices)));
         server.remove_device("todo", "phone")?;
         assert!(matches!(add("1"), Err(Error::NameTaken)));
         let long = "a".repeat(MAX_NAME + 1);
@@ -1096,9 +1208,17 @@ mod tests {
             "a\u{202e}b",
             "a\u{200b}",
             "\u{2028}a",
+            "phone ",
+            "\u{a0}phone",
+            "phone\u{3164}",
+            "\u{2800}",
+            "phone\u{e0041}",
             &long,
         ] {
-            assert!(matches!(add(name), Err(Error::InvalidName(_))));
+            let result = add(name);
+            assert!(matches!(result, Err(Error::InvalidName(_))), "{name:?}");
+            // It may end up in a log.
+            assert!(result.is_err_and(|e| !e.to_string().contains(['\n', '\u{202e}'])));
         }
         add("one more").map(drop)
     }

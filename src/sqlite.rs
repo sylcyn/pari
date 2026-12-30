@@ -96,10 +96,12 @@ fn is_new(conn: &Connection, kind: &Kind) -> Result<bool, Error> {
     let number = |sql| conn.query_row(sql, [], |row| row.get::<_, i32>(0));
     match number("PRAGMA application_id")? {
         id if id == kind.application_id => {
-            if number("PRAGMA user_version")? == kind.format {
+            if number("PRAGMA user_version")? != kind.format {
+                Err(Error::UnknownFormat)
+            } else if tables(conn)? == expected(kind)? {
                 Ok(false)
             } else {
-                Err(Error::UnknownFormat)
+                Err(Error::Damaged)
             }
         }
         0 if number("SELECT count(*) FROM sqlite_schema")? == 0
@@ -109,6 +111,24 @@ fn is_new(conn: &Connection, kind: &Kind) -> Result<bool, Error> {
         }
         _ => Err(Error::NotSyncato),
     }
+}
+
+/// Everything in a file that has a definition, except the statistics that some tools add.
+fn tables(conn: &Connection) -> Result<Vec<String>, Error> {
+    let mut found = conn.prepare(
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
+         AND NOT (type = 'table' AND name GLOB 'sqlite_stat[0-9]') ORDER BY sql",
+    )?;
+    let found = found.query_map([], |row| row.get(0))?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
+/// What [`tables`] must return. A trigger that someone added could undo every change as soon as it is
+/// saved, without an error.
+fn expected(kind: &Kind) -> Result<Vec<String>, Error> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(kind.schema)?;
+    tables(&conn)
 }
 
 /// `FULL` keeps a change that was reported as saved even if the power fails right after. Apple
@@ -121,7 +141,8 @@ fn configure(conn: &Connection) -> Result<(), Error> {
         // to a new file.
         match conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;
-             PRAGMA checkpoint_fullfsync = ON; PRAGMA secure_delete = ON;",
+             PRAGMA checkpoint_fullfsync = ON; PRAGMA secure_delete = ON;
+             PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 16777216;",
         ) {
             Err(e)
                 if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)

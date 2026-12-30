@@ -369,7 +369,8 @@ fn a_changed_byte_ends_the_connection_and_loses_nothing() -> Result {
         failures += 1;
         assert!(failures < 6);
     }
-    assert_eq!(failures, 5);
+    // The last change hits a connection that has worked before, so the sync asks again by itself.
+    assert_eq!(failures, 4);
     let (other, copies) = device()?;
     other.sync_with(&mut join(&server, "todo", "laptop", at)?)?;
     assert_eq!(titles(&copies)?, ["a"]);
@@ -518,6 +519,14 @@ fn the_program_serves_adds_and_removes_and_survives_being_killed() -> Result {
         db.sync_with(&mut Relay::new(&text)?)?;
         finished = i32::try_from(tasks.query().count()?)?;
     }
+    // A connection from before a restart is replaced without an error.
+    let mut relay = Relay::new(&text)?;
+    db.sync_with(&mut relay)?;
+    program.0.kill()?;
+    program.0.wait()?;
+    let _program = Program::start(&file, &at)?;
+    tasks.add(&task("after a restart"))?;
+    assert_eq!(db.sync_with(&mut relay)?.sent, 1);
     println!("{finished} records");
     assert!(finished > 20);
 

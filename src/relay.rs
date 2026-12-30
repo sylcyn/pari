@@ -151,7 +151,8 @@ impl Relay {
     fn connect(&self) -> Result<Channel, Error> {
         let stream = open_stream(&self.link.address)?;
         let mut channel = Channel::connect(stream.into(), &self.link.device, &self.link.relay)?;
-        let relay = wire::read_welcome(&channel.receive(PATIENCE)?).map_err(not_damaged)?;
+        let relay =
+            wire::read_welcome(&channel.receive(PATIENCE, MAX_MESSAGE)?).map_err(not_damaged)?;
         let device = now_ms();
         if device.abs_diff(relay) > MAX_CLOCK_ERROR_MS {
             return Err(Error::WrongClock { device, relay });
@@ -160,13 +161,21 @@ impl Relay {
     }
 
     fn ask<T: Reply>(&mut self, request: &[u8]) -> Result<Option<T>, Error> {
-        // After an error it is gone, because nobody knows what was still on its way.
-        let mut channel = match self.open.take() {
-            Some((channel, used)) if used.elapsed() < MAX_IDLE => channel,
-            _ => self.connect()?,
+        let talk = |mut channel: Channel| {
+            channel.send(request)?;
+            let reply = channel.receive(PATIENCE, MAX_MESSAGE)?;
+            Ok::<_, Error>((channel, reply))
         };
-        channel.send(request)?;
-        let reply = wire::read_reply(&channel.receive(PATIENCE)?).map_err(not_damaged)?;
+        // After an error it is gone, because nobody knows what was still on its way.
+        let open = self.open.take();
+        let open = open.filter(|(_, used)| used.elapsed() < MAX_IDLE);
+        // The relay may have restarted since, or the network changed. Asking again is safe: whatever the
+        // relay has done already, it does not do twice.
+        let (channel, reply) = match open.map(|(channel, _)| talk(channel)) {
+            Some(Ok(done)) => done,
+            _ => talk(self.connect()?)?,
+        };
+        let reply = wire::read_reply(&reply).map_err(not_damaged)?;
         self.open = Some((channel, Instant::now()));
         Ok(reply)
     }

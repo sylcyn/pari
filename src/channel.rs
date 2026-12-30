@@ -79,13 +79,15 @@ const PAIRING_NAME: &[u8] = b"syncato pairing 1";
 pub struct Pairing(HandshakeState);
 
 impl Pairing {
-    /// The new device's side. Returns the request with `message` inside.
+    /// The new device's side. `relay` is the one that the code leads to. Returns the request with `message` inside.
     pub fn ask(
         secret: &[u8; 32],
         host: &PublicKey,
+        relay: &PublicKey,
         message: &[u8],
     ) -> Result<(Self, Vec<u8>), Error> {
-        let builder = Self::builder(secret)?.remote_public_key(host);
+        let name = [PAIRING_NAME, relay].concat();
+        let builder = Self::builder(secret, &name)?.remote_public_key(host);
         let noise = builder.and_then(Builder::build_initiator);
         let mut pairing = Self(noise.map_err(Error::relay)?);
         let request = pairing.write(message)?;
@@ -96,18 +98,22 @@ impl Pairing {
     pub fn receive(
         secret: &[u8; 32],
         own: &SecretKey,
+        relay: &PublicKey,
         request: &[u8],
     ) -> Result<(Self, Vec<u8>), Error> {
-        let builder = Self::builder(secret)?.local_private_key(&own[..]);
+        let name = [PAIRING_NAME, relay].concat();
+        let builder = Self::builder(secret, &name)?.local_private_key(&own[..]);
         let noise = builder.and_then(Builder::build_responder);
         let mut pairing = Self(noise.map_err(Error::relay)?);
         let message = pairing.read(request)?.to_vec();
         Ok((pairing, message))
     }
 
-    fn builder(secret: &[u8; 32]) -> Result<Builder<'_>, Error> {
+    /// `name` includes the relay, because both must mean the same one. Otherwise someone who changed the code could bring the new device to
+    /// theirs.
+    fn builder<'a>(secret: &'a [u8; 32], name: &'a [u8]) -> Result<Builder<'a>, Error> {
         let builder = Builder::new(PAIRING.parse().map_err(Error::relay)?);
-        let builder = builder.prologue(PAIRING_NAME);
+        let builder = builder.prologue(name);
         builder
             .and_then(|builder| builder.psk(0, secret))
             .map_err(Error::relay)
@@ -213,12 +219,13 @@ impl Channel {
         Ok(())
     }
 
-    /// Waits up to `patience` for each frame. Memory is used only for what has arrived.
-    pub fn receive(&mut self, patience: Duration) -> Result<Vec<u8>, Error> {
+    /// Waits up to `patience` for each frame. Memory is used only for what has arrived, and no message may
+    /// be larger than `max`.
+    pub fn receive(&mut self, patience: Duration, max: usize) -> Result<Vec<u8>, Error> {
         let mut message = self.receive_frame(patience)?;
         let len = message.first_chunk().ok_or_else(broken)?;
         let len = usize::try_from(u32::from_be_bytes(*len)).map_err(Error::relay)?;
-        if len > MAX_MESSAGE {
+        if len > max {
             return Err(broken());
         }
         message.drain(..4);
@@ -323,7 +330,7 @@ mod tests {
             // On two threads, because a long one does not fit into the system's buffers.
             let received = std::thread::scope(|scope| {
                 scope.spawn(|| from.send(&message));
-                to.receive(PATIENCE)
+                to.receive(PATIENCE, MAX_MESSAGE)
             });
             assert!(received? == message, "{len}");
         }
@@ -341,7 +348,7 @@ mod tests {
             write_frame(&from.stream, &buffer[..len.map_err(Error::relay)?])?;
             // Without the rule, it would wait for the rest until the time is up.
             let started = Instant::now();
-            assert!(to.receive(PATIENCE).is_err());
+            assert!(to.receive(PATIENCE, MAX_MESSAGE).is_err());
             assert!(started.elapsed() < Duration::from_secs(5));
         }
         Ok(())

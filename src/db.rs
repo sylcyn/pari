@@ -2,6 +2,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
@@ -48,6 +49,11 @@ pub enum ChangeKind {
     /// It was deleted forever.
     Deleted,
 }
+
+/// Each only gives way to a higher one.
+const INTACT: u8 = 0;
+const DAMAGED: u8 = 1;
+const REPAIRED: u8 = 2;
 
 type Hook = Arc<dyn Fn(&Syncato, &Change) + Send + Sync>;
 
@@ -118,6 +124,8 @@ struct Inner {
     no_secrets: Arc<Secrets>,
     /// Those that the app has asked for. The next sync adds them.
     wanted: Mutex<BTreeSet<&'static str>>,
+    /// Whether the app has come across a damaged record, see [`Syncato::repair`].
+    repair: AtomicU8,
     device: [u8; 16],
 }
 
@@ -173,6 +181,7 @@ impl Syncato {
             }),
             no_secrets: Arc::new(Secrets::new(&Key::none())),
             wanted: Mutex::default(),
+            repair: AtomicU8::new(INTACT),
             device: about.device,
         })))
     }
@@ -334,6 +343,24 @@ impl Syncato {
         Ok(())
     }
 
+    /// Remembers a damaged record for the next sync.
+    fn noted<R>(&self, result: Result<R, Error>) -> Result<R, Error> {
+        if matches!(result, Err(Error::Damaged)) {
+            self.0.repair.fetch_max(DAMAGED, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Lets a sync fetch everything again if a record here is damaged, because the relay may have a good
+    /// copy. If it has none, that would help no more the next time, so it happens once.
+    pub(crate) fn repair(&self) -> Result<(), Error> {
+        if self.0.repair.load(Ordering::Relaxed) == DAMAGED {
+            self.start_over()?;
+            self.0.repair.store(REPAIRED, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn about(&self, rows: &mut dyn Rows) -> Result<About, Error> {
         let row = rows.get(&ABOUT)?.ok_or(Error::Damaged)?;
         About::read(&self.0.own, &row.data)
@@ -454,8 +481,10 @@ impl Syncato {
         let done = self.write(|rows| {
             let row = self.row(id, unencrypted);
             let old = rows.get(&row)?;
+            let read =
+                |old: &Row| state_as(&self.secrets(unencrypted), unencrypted, &row, &old.data);
             let mut state = match &old {
-                Some(old) => state_as(&self.secrets(unencrypted), unencrypted, &row, &old.data)?,
+                Some(old) => self.noted(read(old))?,
                 None if new => State::new(id, T::COLLECTION),
                 None => return Err(Error::NotFound(id)),
             };
@@ -509,7 +538,7 @@ fn state_as(
     let mut state = match State::from_bytes(&secrets.open(row, data)?) {
         // Anyone can make one of these, so it must not stop a sync as an encrypted one does. A new
         // format for them needs other row names.
-        Err(Error::UnknownFormat) if unencrypted => return Err(Error::Damaged),
+        Err(Error::UnknownFormat) if !secrets.encrypt() => return Err(Error::Damaged),
         state => state?,
     };
     state.unencrypted = unencrypted;
@@ -689,7 +718,7 @@ impl<T: Record> Collection<T> {
             let found = rows.get(&row)?;
             let secrets = self.db.secrets(unencrypted);
             let read = |found: Row| state_as(&secrets, unencrypted, &row, &found.data);
-            found.map(read).transpose()
+            self.db.noted(found.map(read).transpose())
         })?;
         let Some(state) = state else {
             return Ok(None);
@@ -703,7 +732,8 @@ impl<T: Record> Collection<T> {
     /// Reads the newest copy, lets you edit it and saves the fields you changed, in one step.
     ///
     /// Using the database inside `edit` is an error. Do not use another one there either: two
-    /// threads that do so could wait for each other forever.
+    /// threads that do so could wait for each other forever. For the same reason, do not wait there for a
+    /// thread that uses this one.
     pub fn update(&self, id: Id, edit: impl FnOnce(&mut T)) -> Result<(), Error> {
         self.db.edit::<T>(id, false, |state| {
             if state.trashed() {
@@ -750,7 +780,7 @@ impl<T: Record> Collection<T> {
 
     fn set_trashed(&self, id: Id, trashed: bool, kind: ChangeKind) -> Result<(), Error> {
         self.db.edit::<T>(id, false, |state| {
-            let changed = state.set_trashed(trashed, now_ms(), self.db.0.device);
+            let changed = state.set_trashed(trashed, now_ms(), self.db.0.device)?;
             Ok(changed.then_some(kind))
         })
     }
@@ -764,8 +794,11 @@ impl<T: Record> Collection<T> {
     }
 
     /// Searches the records. Without a filter it finds all that are not in the trash.
-    pub fn query(&self) -> Query<'_, T> {
-        Query::new(self)
+    pub fn query<'a>(&self) -> Query<'a, T>
+    where
+        T: 'a,
+    {
+        Query::new(self.clone())
     }
 
     /// Every record that is or is not in the trash, oldest first, and an error for each that could
@@ -796,7 +829,7 @@ impl<T: Record> Collection<T> {
         };
         let mut items = Vec::with_capacity(found.len());
         for (row, sealed) in found {
-            match read(&row, &sealed) {
+            match self.db.noted(read(&row, &sealed)) {
                 Ok(item) => items.extend(item),
                 Err(e) => errors.push(e),
             }

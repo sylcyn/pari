@@ -21,6 +21,22 @@ pub enum Value {
     Bytes(Vec<u8>),
     /// A list of texts, such as tags. It is replaced as a whole.
     List(Vec<String>),
+    /// A kind that only a newer version of Syncato knows. It is kept as it is.
+    Unknown(Unknown),
+}
+
+/// See [`Value::Unknown`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unknown {
+    kind: u8,
+    bytes: Vec<u8>,
+}
+
+impl Unknown {
+    #[cfg(any(test, kani))]
+    pub const fn new(kind: u8, bytes: Vec<u8>) -> Self {
+        Self { kind, bytes }
+    }
 }
 
 /// A type that a record can have as a field.
@@ -122,6 +138,8 @@ impl Field for Option<Id> {
 }
 
 impl Value {
+    /// Every kind above 6 has its length in front, so that older versions can keep what they do not know.
+    /// It must also be ordered by its bytes, as they do.
     pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Self::Null => out.push(0),
@@ -149,6 +167,10 @@ impl Value {
                     write_bytes(out, value.as_bytes())?;
                 }
             }
+            Self::Unknown(value) => {
+                out.push(value.kind);
+                write_bytes(out, &value.bytes)?;
+            }
         }
         Ok(())
     }
@@ -166,7 +188,10 @@ impl Value {
                     .map(|_| from.text())
                     .collect::<Result<_, _>>()?,
             ),
-            _ => return Err(Error::UnknownFormat),
+            kind => Self::Unknown(Unknown {
+                kind,
+                bytes: from.bytes()?.to_vec(),
+            }),
         })
     }
 
@@ -179,6 +204,7 @@ impl Value {
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
             (Self::List(a), Self::List(b)) => a.cmp(b),
+            (Self::Unknown(a), Self::Unknown(b)) => (a.kind, &a.bytes).cmp(&(b.kind, &b.bytes)),
             _ => self.kind().cmp(&other.kind()),
         }
     }
@@ -192,6 +218,7 @@ impl Value {
             Self::Text(_) => 4,
             Self::Bytes(_) => 5,
             Self::List(_) => 6,
+            Self::Unknown(value) => value.kind,
         }
     }
 }

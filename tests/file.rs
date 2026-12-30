@@ -453,3 +453,57 @@ fn a_closed_database_is_one_complete_file_even_with_a_hook() -> Result {
     );
     Ok(())
 }
+
+/// It undoes every change right after it is saved.
+#[test]
+fn a_file_with_something_added_to_it_does_not_open() -> Result {
+    let folder = Folder::new()?;
+    let tasks = Syncato::open(folder.file(), key()?)?.collection::<Task>();
+    tasks.add(&task("one"))?;
+    drop(tasks);
+    // Statistics from a tool do no harm.
+    let conn = rusqlite::Connection::open(folder.file())?;
+    conn.execute_batch("ANALYZE;")?;
+    Syncato::open(folder.file(), key()?)?;
+    conn.execute_batch(
+        "CREATE TRIGGER t AFTER UPDATE ON syncato_rows WHEN new.data <> old.data
+         BEGIN UPDATE syncato_rows SET data = old.data WHERE id = old.id; END;",
+    )?;
+    let opened = Syncato::open(folder.file(), key()?);
+    assert!(matches!(opened, Err(Error::Damaged)), "{opened:?}");
+    Ok(())
+}
+
+#[test]
+fn a_damaged_record_comes_back_from_the_relay() -> Result {
+    let folder = Folder::new()?;
+    let relay = &mut syncato::MemoryRelay::new()?;
+    let db = Syncato::open(folder.file(), key()?)?;
+    let tasks = db.collection::<Task>();
+    let ids = [tasks.add(&task("one"))?, tasks.add(&task("two"))?];
+    db.sync_with(relay)?;
+    db.sync_with(relay)?;
+    let damage = "UPDATE syncato_rows SET data = zeroblob(300) WHERE id <> zeroblob(16)";
+    let conn = rusqlite::Connection::open(folder.file())?;
+    assert_eq!(conn.execute(damage, [])?, 2);
+    assert!(matches!(tasks.query().to_vec(), Err(Error::Damaged)));
+    assert_eq!(db.sync_with(relay)?.damaged, 0);
+    assert_eq!(tasks.query().count()?, 2);
+    drop((db, tasks));
+
+    // Also when the app finds it by its ID.
+    for by_edit in [false, true] {
+        let db = Syncato::open(folder.file(), key()?)?;
+        let tasks = db.collection::<Task>();
+        conn.execute(damage, [])?;
+        let found = if by_edit {
+            tasks.trash(ids[0])
+        } else {
+            tasks.get(ids[0]).map(drop)
+        };
+        assert!(matches!(found, Err(Error::Damaged)));
+        db.sync_with(relay)?;
+        assert_eq!(tasks.query().count()?, 2);
+    }
+    Ok(())
+}

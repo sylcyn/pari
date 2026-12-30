@@ -220,7 +220,7 @@ fn hooks_hear_about_each_real_change_once_it_is_saved() -> Result {
         (ChangeKind::Restored, true),
         (ChangeKind::Deleted, false),
     ];
-    let heard = heard.lock().map_or_default(|list| list.clone());
+    let heard = heard.lock().map(|list| list.clone()).unwrap_or_default();
     assert_eq!(
         heard,
         expected.map(|(kind, found)| ("tasks".to_owned(), kind, found))

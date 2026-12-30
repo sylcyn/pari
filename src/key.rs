@@ -110,10 +110,11 @@ impl Secrets {
             return Ok([&self.hash("check", row, plain), plain].concat());
         };
         let len = u32::try_from(plain.len()).map_err(|_| Error::TooLarge)?;
-        let mut padded = Vec::with_capacity(plain.len() + 4 + BUCKET);
+        let mut padded = Zeroizing::new(Vec::with_capacity(plain.len() + 4 + BUCKET));
         padded.extend_from_slice(&len.to_be_bytes());
         padded.extend_from_slice(plain);
-        padded.resize(padded.len().next_multiple_of(BUCKET), 0);
+        let len = padded.len().next_multiple_of(BUCKET);
+        padded.resize(len, 0);
 
         let nonce = random::<NONCE_LEN>()?;
         let sealed = cipher(key)

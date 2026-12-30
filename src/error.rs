@@ -51,6 +51,8 @@ pub enum Error {
     Expired,
     /// Another device already has that name.
     NameTaken,
+    /// The space on the relay has 100 devices, which is the most. Remove one first.
+    TooManyDevices,
     /// This database has no link to a relay yet.
     NotConnected,
     /// The relay does not let this device in, normally because it was removed. If it could sync until
@@ -99,7 +101,7 @@ impl fmt::Display for Error {
             Self::WrongType { id, field } => {
                 write!(f, "field `{field}` of record {id} has another type")
             }
-            Self::InvalidName(name) => write!(f, "`{name}` cannot be a name"),
+            Self::InvalidName(name) => write!(f, "{name:?} cannot be a name"),
             Self::TooLarge => f.write_str("the record is too large"),
             Self::Busy => f.write_str("the database was used inside a change to it"),
             Self::NoRandomNumbers => f.write_str("the system has no secure random numbers"),
@@ -108,6 +110,7 @@ impl fmt::Display for Error {
             Self::InvalidCode => f.write_str("not a valid code"),
             Self::Expired => f.write_str("the code can no longer be used"),
             Self::NameTaken => f.write_str("another device already has that name"),
+            Self::TooManyDevices => f.write_str("the relay has no room for another device"),
             Self::NotConnected => f.write_str("this device is not connected to a relay"),
             Self::NotAllowed => f.write_str("the relay does not allow this device to do that"),
             Self::WrongClock { device, relay } => {

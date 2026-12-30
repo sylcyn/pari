@@ -20,6 +20,7 @@ const ASK: u8 = 12;
 const ANSWER: u8 = 13;
 const SEALED: u8 = 14;
 const RECOVER: u8 = 15;
+const ALONE: u8 = 16;
 
 const DONE: u8 = 0;
 const START_OVER: u8 = 1;
@@ -28,6 +29,8 @@ const FAILED: u8 = 3;
 const NAME_TAKEN: u8 = 4;
 const EXPIRED: u8 = 5;
 const INVALID_CODE: u8 = 6;
+const TOO_MANY_DEVICES: u8 = 7;
+const UNKNOWN: u8 = 8;
 
 const STORED: u8 = 0;
 const OUTDATED: u8 = 1;
@@ -46,6 +49,8 @@ pub enum Order {
     Devices,
     /// Answers with one item if there was a device with that name.
     Remove(String),
+    /// Shuts out every device but the caller.
+    Alone,
     /// Gives the caller a new, empty space and deletes the old one with everyone in it. Once the caller
     /// uses this key, its present one ends.
     Replace(PublicKey),
@@ -84,6 +89,7 @@ impl Order {
                 out.push(REMOVE);
                 write_bytes(&mut out, name.as_bytes())?;
             }
+            Self::Alone => out.push(ALONE),
             Self::Replace(key) => out.extend([&[REPLACE][..], key].concat()),
             Self::Invite(guest) => out.extend([&[INVITE][..], guest].concat()),
             Self::Request(guest) => out.extend([&[REQUEST][..], guest].concat()),
@@ -121,6 +127,7 @@ impl Order {
         Ok(match kind {
             DEVICES => Self::Devices,
             REMOVE => Self::Remove(from.text()?),
+            ALONE => Self::Alone,
             REPLACE => Self::Replace(from.array()?),
             INVITE => Self::Invite(from.array()?),
             REQUEST => Self::Request(from.array()?),
@@ -137,7 +144,7 @@ impl Order {
             ANSWER => Self::Answer,
             SEALED => Self::Sealed,
             RECOVER => Self::Recover(from.array()?, from.text()?),
-            _ => return Err(Error::Damaged),
+            _ => return Err(Error::UnknownFormat),
         })
     }
 }
@@ -157,6 +164,7 @@ impl Reply for List {
 }
 
 impl Request {
+    /// [`Error::UnknownFormat`] is one that only a newer version knows. Answer it with [`UNKNOWN_REQUEST`].
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
         let mut from = Reader(bytes);
         let request = match from.byte()? {
@@ -262,6 +270,8 @@ impl Reply for Receipt {
     }
 }
 
+pub const UNKNOWN_REQUEST: &[u8] = &[UNKNOWN];
+
 /// Only what the device can act on goes out. The relay reports other errors on its own side.
 pub fn write_reply(result: &Result<Option<impl Reply>, Error>) -> Result<Vec<u8>, Error> {
     Ok(match result {
@@ -275,6 +285,7 @@ pub fn write_reply(result: &Result<Option<impl Reply>, Error>) -> Result<Vec<u8>
         Err(Error::NameTaken) => vec![NAME_TAKEN],
         Err(Error::Expired) => vec![EXPIRED],
         Err(Error::InvalidCode) => vec![INVALID_CODE],
+        Err(Error::TooManyDevices) => vec![TOO_MANY_DEVICES],
         Err(_) => vec![FAILED],
     })
 }
@@ -288,6 +299,12 @@ pub fn read_reply<T: Reply>(bytes: &[u8]) -> Result<Option<T>, Error> {
         NAME_TAKEN => return Err(Error::NameTaken),
         EXPIRED => return Err(Error::Expired),
         INVALID_CODE => return Err(Error::InvalidCode),
+        TOO_MANY_DEVICES => return Err(Error::TooManyDevices),
+        UNKNOWN => {
+            return Err(Error::relay(
+                "the relay is too old for this app, so update it",
+            ));
+        }
         FAILED => return Err(Error::relay("the relay has a problem with its storage")),
         _ => return Err(Error::Damaged),
     };
@@ -303,14 +320,11 @@ pub fn write_welcome(time: Option<u64>) -> Vec<u8> {
     )
 }
 
+/// A newer relay may say more after that.
 pub fn read_welcome(bytes: &[u8]) -> Result<u64, Error> {
     let mut from = Reader(bytes);
     match from.byte()? {
-        DONE => {
-            let time = from.number()?;
-            end(&from)?;
-            Ok(time)
-        }
+        DONE => from.number(),
         NOT_ALLOWED => Err(Error::NotAllowed),
         _ => Err(Error::Damaged),
     }

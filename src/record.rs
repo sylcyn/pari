@@ -117,7 +117,7 @@ macro_rules! record {
             fn fields(&self) -> ::std::vec::Vec<(&'static str, $crate::Value)> {
                 ::std::vec![$( (
                     ::core::stringify!($field),
-                    $crate::Field::to_value(&self.$field),
+                    <$type as $crate::Field>::to_value(&self.$field),
                 ) ),*]
             }
 
@@ -208,13 +208,18 @@ impl State {
     }
 
     /// Returns whether that changed anything.
-    pub fn set_trashed(&mut self, trashed: bool, now: u64, device: [u8; 16]) -> bool {
+    pub fn set_trashed(
+        &mut self,
+        trashed: bool,
+        now: u64,
+        device: [u8; 16],
+    ) -> Result<bool, Error> {
         if self.trashed() == trashed {
-            return false;
+            return Ok(false);
         }
-        let time = self.next_time(now);
+        let time = self.next_time(now)?;
         self.put(TRASHED, Value::Bool(trashed), time, device);
-        true
+        Ok(true)
     }
 
     pub fn set(
@@ -223,7 +228,7 @@ impl State {
         now: u64,
         device: [u8; 16],
     ) -> Result<(), Error> {
-        let time = self.next_time(now);
+        let time = self.next_time(now)?;
         for (name, value) in fields {
             let name = plain(name);
             if name.is_empty() || name.starts_with('$') {
@@ -274,10 +279,14 @@ impl State {
             })
     }
 
-    /// Later than every edit this record has seen, even if the clock was turned back.
-    fn next_time(&self, now: u64) -> u64 {
+    /// Later than every edit this record has seen, even if the clock was turned back. No clock gets to the
+    /// highest time, but a stolen device could claim it. An edit after that would be lost unnoticed.
+    fn next_time(&self, now: u64) -> Result<u64, Error> {
         let last = self.cells.values().map(|cell| cell.time).max();
-        last.map_or(now, |last| now.max(last.saturating_add(1)))
+        last.map_or(Ok(now), |last| {
+            let next = last.checked_add(1).ok_or(Error::Damaged)?;
+            Ok(now.max(next))
+        })
     }
 
     fn put(&mut self, name: &str, value: Value, time: u64, device: [u8; 16]) {
@@ -343,6 +352,44 @@ impl State {
 mod tests {
     use super::*;
 
+    /// As a later version of this crate would write it.
+    #[test]
+    fn a_kind_of_value_from_a_newer_version_is_kept() -> Result<(), Error> {
+        let id = Id::new()?;
+        let unknown = || Value::Unknown(crate::value::Unknown::new(7, vec![1, 2, 3]));
+        let mut newer = State::new(id, "tasks");
+        newer.set(
+            vec![("place", unknown()), ("title", Value::Int(1))],
+            5,
+            [1; 16],
+        )?;
+        let bytes = newer.to_bytes()?;
+        let mut here = State::from_bytes(&bytes)?;
+        assert_eq!(here.to_bytes()?, bytes);
+        here.set(vec![("title", Value::Int(2))], 6, [2; 16])?;
+        newer.merge(&here)?;
+        assert_eq!(newer.cells["place"].value, unknown());
+        assert_eq!(newer.cells["title"].value, Value::Int(2));
+        assert!(Stored(&newer).get::<i64>("place").is_err());
+        for end in 0..bytes.len() {
+            assert!(State::from_bytes(&bytes[..end]).is_err());
+        }
+        Ok(())
+    }
+
+    /// A stolen device could have sent it.
+    #[test]
+    fn an_edit_that_could_not_win_is_an_error() -> Result<(), Error> {
+        let mut state = State::new(Id::new()?, "tasks");
+        state.set(vec![("title", Value::Int(1))], u64::MAX - 1, [9; 16])?;
+        state.set(vec![("title", Value::Int(2))], 5, [1; 16])?;
+        let again = state.set(vec![("title", Value::Int(3))], 5, [1; 16]);
+        assert!(matches!(again, Err(Error::Damaged)));
+        assert!(state.set_trashed(true, 5, [1; 16]).is_err());
+        state.delete();
+        Ok(())
+    }
+
     fn sample() -> Result<State, Error> {
         let mut state = State::new(Id::from_bytes([7; 16]), "tasks");
         let fields = vec![
@@ -355,7 +402,7 @@ mod tests {
             ("text", Value::Text("é".into())),
         ];
         state.set(fields, 1000, [9; 16])?;
-        state.set_trashed(true, 1000, [9; 16]);
+        state.set_trashed(true, 1000, [9; 16])?;
         Ok(state)
     }
 

@@ -15,7 +15,7 @@ type Order<'a, T> = Box<dyn Fn(&Item<T>, &Item<T>) -> Ordering + 'a>;
 /// you call them. Records come oldest first unless you sort them.
 #[must_use = "a query does nothing until you call `to_vec`, `first` or `count`"]
 pub struct Query<'a, T> {
-    from: &'a Collection<T>,
+    from: Collection<T>,
     trashed: bool,
     filters: Vec<Filter<'a, T>>,
     order: Option<Order<'a, T>>,
@@ -23,8 +23,8 @@ pub struct Query<'a, T> {
     take: usize,
 }
 
-impl<'a, T: Record> Query<'a, T> {
-    pub(crate) const fn new(from: &'a Collection<T>) -> Self {
+impl<'a, T: Record + 'a> Query<'a, T> {
+    pub(crate) const fn new(from: Collection<T>) -> Self {
         Self {
             from,
             trashed: false,

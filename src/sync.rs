@@ -29,7 +29,8 @@ const MAX_ROUNDS: usize = 100;
 /// After this many rounds, fetch everything again in case this device has lost its place.
 const START_OVER: usize = 5;
 /// Stops a relay that never comes to an end. What arrived is kept, so the next sync goes on there.
-const MAX_PAGES: usize = 10_000;
+/// A full space of the relay in this crate has fewer than half as many.
+pub const MAX_PAGES: usize = 20_000;
 
 /// One record as a relay keeps it. Unless the app leaves out the encryption, the relay cannot read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,7 +127,8 @@ pub struct SyncReport {
     /// Records that the relay stored for this device.
     pub sent: usize,
     /// Records on their way in or out that could not be read. They were left out. A copy on the
-    /// relay is replaced if this device has a good one, and the other way round.
+    /// relay is replaced if this device has a good one. It is the other way round once the app has come
+    /// across the damage, for example in a [query](crate::Query), and syncs.
     pub damaged: usize,
     /// Records that the relay did not take. They are only on this device.
     pub refused: usize,
@@ -209,14 +211,17 @@ impl Syncato {
     /// or let them join each other. Records of a kind that is
     /// [unencrypted](crate::record!) arrive once the app has used its [collection](Self::collection), so
     /// do that before the first sync. Until then they count as damaged.
-    pub fn sync_with(&self, transport: &mut impl Transport) -> Result<SyncReport, Error> {
+    pub fn sync_with(
+        &self,
+        transport: &mut (impl Transport + ?Sized),
+    ) -> Result<SyncReport, Error> {
         self.exchange(transport, false)
     }
 
     /// See [`Self::sync_with`] and [`Progress::skip_unknown`].
     pub(crate) fn exchange(
         &self,
-        transport: &mut impl Transport,
+        transport: &mut (impl Transport + ?Sized),
         skip_unknown: bool,
     ) -> Result<SyncReport, Error> {
         let mut report = Progress {
@@ -224,6 +229,7 @@ impl Syncato {
             ..Progress::default()
         };
         self.choose_wanted()?;
+        self.repair()?;
         for round in 0..MAX_ROUNDS {
             if round == START_OVER {
                 self.start_over()?;
@@ -259,7 +265,7 @@ impl Syncato {
     /// Returns the place reached, and false if it has a record in a format that is not known here.
     fn pull(
         &self,
-        transport: &mut impl Transport,
+        transport: &mut (impl Transport + ?Sized),
         report: &mut Progress,
     ) -> Result<(Place, bool), Error> {
         while report.pages < MAX_PAGES {
@@ -440,7 +446,7 @@ impl Syncato {
     /// device or another sync was faster.
     fn push(
         &self,
-        transport: &mut impl Transport,
+        transport: &mut (impl Transport + ?Sized),
         reached: &Place,
         report: &mut Progress,
     ) -> Result<bool, Error> {

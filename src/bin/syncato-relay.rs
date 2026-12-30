@@ -17,7 +17,9 @@ Usage:
 
 `serve` creates the file if there is none, and listens on 0.0.0.0:7700 unless told otherwise.
 `add` writes a link for the device to a new file. Whoever has the link can use the relay as that
-device. With `--sync-only` it cannot add or remove other devices. The other commands also work while the relay is running.";
+device. Use it for the first device of a space, which can then add others in the app. With
+`--sync-only` it is for a program without a key: it can send only unencrypted records and cannot add or
+remove devices. The other commands also work while the relay is running.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -51,7 +53,7 @@ fn run(args: &[&str]) -> Result<()> {
             for device in existing(file)?.devices()? {
                 let note = match device.rights {
                     Rights::SyncOnly => "\tsync only",
-                    Rights::Manage => "",
+                    _ => "",
                 };
                 println!("{}\t{}{note}", device.space, device.name);
             }
@@ -88,12 +90,19 @@ fn add(file: &str, space: &str, device: &str, options: &[&str]) -> Result<()> {
         return Err(USAGE.into());
     };
     let relay = existing(file)?;
+    let first = !relay.devices()?.iter().any(|device| device.space == space);
     if let Err(e) = relay.add_device(space, device, address, rights)?.save(link) {
         // Without the link, nobody could ever use it.
         relay.remove_device(space, device)?;
         return Err(format!("{link} could not be written: {e}").into());
     }
     println!("Added {device} to {space}. Move {link} to the device and keep it secret.");
+    if !first && rights == Rights::Manage {
+        println!(
+            "Note: {space} already has a device. This one gets no key from it, so they cannot read each \
+             other's records. To share them, let that device invite this one in the app instead."
+        );
+    }
     Ok(())
 }
 

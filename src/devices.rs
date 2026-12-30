@@ -1,6 +1,7 @@
 //! Adding, removing and recovering devices.
 
 use core::fmt;
+use core::ops::Deref;
 use core::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,7 +90,7 @@ impl Syncato {
         let number = format!("{number:06}");
         let encrypts = [u8::from(self.encrypts())];
         let message = [number.as_bytes(), &public, &encrypts, name.as_bytes()].concat();
-        let (pairing, request) = Pairing::ask(secret, host, &message)?;
+        let (pairing, request) = Pairing::ask(secret, host, relay, &message)?;
         let mut relay = Relay::to(Parts {
             relay: *relay,
             device: login(secret),
@@ -134,9 +135,10 @@ impl Syncato {
     ///
     /// Everything on the relay is replaced by this device's records under a new key, which the lost
     /// device cannot read. It keeps what it already had. The recovery code stops working, so
-    /// [set](Self::set_recovery_code) one afterwards.
+    /// [set](Self::set_recovery_code) a new one afterwards. With the old one again, a dishonest relay could
+    /// bring back the key that the lost device knows.
     ///
-    /// It syncs first and last. If it fails, nothing is lost, but it may be half done: call it again.
+    /// The others are shut out first, then it syncs before and after the change. If it fails, nothing is lost, but it may be half done: call it again.
     /// No other program should sync the same file meanwhile.
     ///
     /// The report is about the first sync. Records that it counts as damaged are gone from the relay, and
@@ -150,6 +152,8 @@ impl Syncato {
         };
         self.with_relay(|relay| {
             let old = Parts::read(&self.link()?)?;
+            // First, or a lost device could keep changing records so that this never ends.
+            relay.order(&Order::Alone)?;
             // A copy of this file from before must not get in and go on with the old key.
             let (device, public) = new_keys()?;
             let link = Link::new(&old.relay, &device, &old.address)?;
@@ -309,7 +313,9 @@ impl Invite {
     }
 
     fn read(&self, request: &[u8]) -> Result<JoinRequest, Error> {
-        let (mut pairing, message) = Pairing::receive(&self.secret, &self.own, request)?;
+        let link = self.db.link()?;
+        let relay = Parts::read(&link)?.relay;
+        let (mut pairing, message) = Pairing::receive(&self.secret, &self.own, &relay, request)?;
         let mut from = Reader(&message);
         let read = |from: &mut Reader<'_>| Ok((from.array::<6>()?, from.array()?, from.bool()?));
         let (number, device, encrypts) = read(&mut from).map_err(|_: Error| broken())?;
@@ -322,7 +328,7 @@ impl Invite {
             return Err(Error::EncryptionChanged);
         }
         Ok(JoinRequest {
-            relay: Relay::new(&self.db.link()?)?,
+            relay: Relay::new(&link)?,
             answer: pairing.write(&write_key(&self.db.key()?))?,
             guest: self.guest,
             device,
@@ -424,6 +430,17 @@ impl Joining {
 /// Whoever has it can read all records on the relay. The user keeps it on paper, away from the devices.
 pub struct RecoveryCode(Zeroizing<[u8; 16]>);
 
+/// Wiped from memory when dropped.
+struct Text(Zeroizing<String>);
+
+impl Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Leaves out the letters that look like a digit or another letter.
 const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 28;
@@ -435,7 +452,7 @@ impl RecoveryCode {
     }
 
     /// The code as the user writes it down: 28 letters and digits in groups of four.
-    pub fn text(&self) -> Zeroizing<String> {
+    pub fn text(&self) -> impl Deref<Target = str> + use<> {
         let mut text = Zeroizing::new(String::with_capacity(CODE_LEN + 6));
         let bytes = self.checked();
         for at in 0..CODE_LEN {
@@ -448,7 +465,7 @@ impl RecoveryCode {
             let digit = bits.fold(0, |digit, bit| digit * 2 + usize::from(bit));
             text.push(char::from(DIGITS[digit]));
         }
-        text
+        Text(text)
     }
 
     /// The secret and 12 more bits, which find most typing errors.
@@ -539,7 +556,7 @@ mod tests {
             assert_eq!(text.len(), 34);
             let typed = text.to_lowercase().replace('-', " ").replace('0', "o");
             let typed = format!(" {} ", typed.replacen('1', "l", 1).replace('1', "I"));
-            for text in [text.as_str(), &typed] {
+            for text in [&*text, &typed] {
                 assert_eq!(*text.parse::<RecoveryCode>()?.0, secret, "{text}");
             }
             let sealed = code.seal(&[5; 32], &Key::from_bytes([6; 32])?)?;
@@ -558,7 +575,7 @@ mod tests {
         for at in (0..text.len()).filter(|at| at % 5 != 4) {
             for digit in DIGITS.iter().map(|digit| char::from(*digit)) {
                 let typed = format!("{}{digit}{}", &text[..at], &text[at + 1..]);
-                missed += usize::from(typed != *text && !wrong(&typed));
+                missed += usize::from(typed != text[..] && !wrong(&typed));
             }
         }
         // 1 in 4,096 is expected to slip through. The relay does not know those.
@@ -567,7 +584,7 @@ mod tests {
             "",
             "0",
             &text[1..],
-            &format!("{}0", *text),
+            &format!("{}0", &*text),
             "\u{e4}",
             &text.repeat(9),
         ] {
@@ -619,6 +636,70 @@ mod tests {
         Ok(())
     }
 
+    /// It never stops overwriting a record that the phone keeps repairing.
+    #[test]
+    fn a_lost_device_that_is_connected_is_shut_out_first() -> Result<(), Error> {
+        let (phone, lost) = serve("todo")?;
+        phone.collection().add(&Note { text: "a".into() })?;
+        phone.sync()?;
+        let (started, wait) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let thief = scope.spawn(move || {
+                let mut relay = Relay::new(&lost)?;
+                let page = relay.pull(&Checkpoint::default(), 0)?.ok_or(Error::Busy)?;
+                let (row, mut replaces) = (page.records[0].row, page.records[0].version);
+                // Ends by itself if nobody stops it.
+                let started_at = Instant::now();
+                while started_at.elapsed() < Duration::from_secs(10) {
+                    let upload = Upload {
+                        row,
+                        replaces,
+                        data: vec![0; 40],
+                    };
+                    let receipt = relay.push(&Checkpoint::default(), &[upload])?;
+                    let answers = receipt.ok_or(Error::Busy)?.answers;
+                    if let [crate::Answer::Stored(version)] = answers[..] {
+                        replaces = version;
+                        started.send(()).map_err(Error::relay)?;
+                    } else {
+                        let page = relay.pull(&Checkpoint::default(), 0)?.ok_or(Error::Busy)?;
+                        let found = page.records.iter().find(|record| record.row == row);
+                        replaces = found.map_or(0, |record| record.version);
+                    }
+                }
+                Ok(())
+            });
+            for _ in 0..20 {
+                wait.recv().map_err(Error::relay)?;
+            }
+            phone.replace_key()?;
+            let end: Result<(), Error> = thief.join().map_err(|_| broken())?;
+            assert!(matches!(end, Err(Error::NotAllowed)), "{end:?}");
+            assert_eq!(phone.collection::<Note>().query().count()?, 1);
+            assert_eq!(phone.devices()?.len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_relay_says_that_it_does_not_know_a_request() -> Result<(), Error> {
+        use crate::channel::{Channel, MAX_MESSAGE, PATIENCE};
+        let (_phone, link) = serve("todo")?;
+        let link = Parts::read(&link)?;
+        let stream = std::net::TcpStream::connect(&link.address).map_err(Error::relay)?;
+        let mut channel = Channel::connect(stream.into(), &link.device, &link.relay)?;
+        channel.receive(PATIENCE, MAX_MESSAGE)?;
+        for request in [vec![99, 1, 2], Order::Devices.write()?] {
+            channel.send(&request)?;
+            let reply = channel.receive(PATIENCE, MAX_MESSAGE)?;
+            let reply = crate::wire::read_reply::<crate::wire::List>(&reply);
+            let old = |e: &Error| e.to_string().contains("update it");
+            assert_eq!(reply.as_ref().is_err_and(old), request[0] == 99);
+            assert_eq!(reply.is_ok(), request[0] != 99);
+        }
+        Ok(())
+    }
+
     #[test]
     fn the_key_that_opens_a_file_is_never_shared() -> Result<(), Error> {
         let own = Key::generate()?;
@@ -640,18 +721,20 @@ mod tests {
     #[test]
     fn only_the_two_devices_can_read_what_they_tell_each_other() -> Result<(), Error> {
         let ((own, public), (other, _)) = (new_keys()?, new_keys()?);
-        let (secret, wrong) = ([7; 32], [8; 32]);
-        let (mut new, request) = Pairing::ask(&secret, &public, b"482913 phone")?;
+        let (secret, wrong, relay) = ([7; 32], [8; 32], [9; 32]);
+        let (mut new, request) = Pairing::ask(&secret, &public, &relay, b"482913 phone")?;
         assert!(!request.windows(5).any(|part| part == b"phone"));
         // Without the code nobody can ask, and with a photo of it nobody can read the number.
-        let (_, forged) = Pairing::ask(&wrong, &public, b"000000 thief")?;
-        assert!(Pairing::receive(&secret, &own, &forged).is_err());
-        assert!(Pairing::receive(&secret, &other, &request).is_err());
+        let (_, forged) = Pairing::ask(&wrong, &public, &relay, b"000000 thief")?;
+        assert!(Pairing::receive(&secret, &own, &relay, &forged).is_err());
+        assert!(Pairing::receive(&secret, &other, &relay, &request).is_err());
+        // Nor can someone change the relay in the code.
+        assert!(Pairing::receive(&secret, &own, &[1; 32], &request).is_err());
 
-        let (mut host, message) = Pairing::receive(&secret, &own, &request)?;
+        let (mut host, message) = Pairing::receive(&secret, &own, &relay, &request)?;
         assert_eq!(message, b"482913 phone");
         let answer = host.write(b"the key")?;
-        let (mut thief, _) = Pairing::ask(&secret, &public, b"000000 thief")?;
+        let (mut thief, _) = Pairing::ask(&secret, &public, &relay, b"000000 thief")?;
         assert!(thief.read(&answer).is_err());
         for at in 0..answer.len() {
             let mut changed = answer.clone();

@@ -8,7 +8,7 @@
 //! only empty ones and ones with a single character, byte or item.
 
 use crate::record::Cell;
-use crate::value::Value;
+use crate::value::{Unknown, Value};
 
 fn any_text() -> String {
     let c: u8 = kani::any();
@@ -32,11 +32,19 @@ fn any_value() -> Value {
         } else {
             vec![kani::any()]
         }),
-        _ => Value::List(if kani::any() {
+        6 => Value::List(if kani::any() {
             vec![]
         } else {
             vec![String::new()]
         }),
+        kind => Value::Unknown(Unknown::new(
+            kind,
+            if kani::any() {
+                vec![]
+            } else {
+                vec![kani::any()]
+            },
+        )),
     }
 }
 

@@ -682,3 +682,29 @@ fn an_unencrypted_record_counts_only_in_its_own_row() -> Result<(), Error> {
     assert_eq!(to.collection::<Task>().query().count()?, 2);
     Ok(())
 }
+
+/// Anyone can send one to a program without a key.
+#[test]
+fn an_unknown_record_does_not_stop_a_program_without_a_key() -> Result<(), Error> {
+    let relay = &mut MemoryRelay::new()?;
+    let (from, to) = (
+        Syncato::in_memory(Key::none())?,
+        Syncato::in_memory(Key::none())?,
+    );
+    let row = [8; 16];
+    let data = crate::key::Secrets::new(&Key::none()).seal(&row, &[99, 1])?;
+    let replaces = 0;
+    relay.push(
+        &Checkpoint::default(),
+        &[Upload {
+            row,
+            replaces,
+            data,
+        }],
+    )?;
+    from.collection().add(&Photo { title: "a".into() })?;
+    from.sync_with(relay)?;
+    let report = to.sync_with(relay)?;
+    assert_eq!((report.received, report.damaged), (1, 1));
+    Ok(())
+}
