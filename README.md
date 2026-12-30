@@ -16,12 +16,12 @@ that one person makes on several devices. It needs no accounts.
 ## Install
 
 ```sh
-cargo add --git https://github.com/sylcyn/syncato --features relay
+cargo add syncato --features relay
 ```
 
 Leave out `--features relay` if you do not sync over a network.
 
-It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
+It needs Rust 1.95 or later and a C compiler, which builds SQLite.
 
 ## Use
 
@@ -54,7 +54,7 @@ let next = tasks
 - When a call returns without an error, the change is on disk.
 - The compiler checks queries, so a misspelt field does not build.
 - `Syncato` can be cloned and used from any thread.
-- A field can be text, a number, a `bool`, bytes, a list of texts or an `Option` of these. Use
+- A field can be text, an `i64` or smaller integer, an `f64`, a `bool`, bytes, a list of texts or an `Option` of these. Use
   `Option<Id>` to point to another record, and implement `Field` for your own types.
 
 To try it, clone this repository and run `cargo run --example todo -- "Buy milk"`.
@@ -163,11 +163,13 @@ if joining.wait(Duration::from_secs(60))? {
 
 - The code works once and for 10 minutes. It does not contain the key, so a photo of it is not enough:
   whoever uses it shows another number.
+- Only join with a code from a device of your own. Whoever made it gets the records that the new device
+  already has.
 - Every device creates a key of its own for `Syncato::open`. The key that they share stays inside the
   encrypted files, and your app never handles it.
 - Records that the new device already had stay, and are shared.
 - Every device can add and remove others. `db.devices()` lists them, and `db.remove_device("Pixel 9")`
-  shuts one out that you sold or wiped. Devices that it added stay.
+  shuts one out that you sold or wiped. Devices that it added stay. There can be up to 100.
 
 ### When a device is lost
 
@@ -202,8 +204,9 @@ db.recover("home.example.net:7700", &typed.parse()?, "New phone")?;
 db.sync()?;
 ```
 
-`replace_key` cancels the code, because a lost device could have set one of its own. Set one again
-afterwards. It can be the one that was written down, if the user types it in. Removing the device that set
+`replace_key` cancels the code, because a lost device could have set one of its own. Generate a new one
+afterwards and let the user destroy the old one. With the old one again, a dishonest relay could bring back
+the key that the lost device knows. Removing the device that set
 the code cancels it too. `db.has_recovery_code()` tells whether there is one. Two apps on one relay need
 different codes.
 
@@ -214,7 +217,7 @@ Without a device and without a code, the records on the relay cannot be read. Th
 Any computer that your devices can reach will do. Install the program and start it:
 
 ```sh
-cargo install --git https://github.com/sylcyn/syncato --features relay
+cargo install syncato --features relay
 syncato-relay serve relay.db
 ```
 
@@ -240,8 +243,10 @@ syncato-relay remove relay.db todo phone
 - To reach a relay at home from elsewhere, open its port, which is 7700, on your router, or use a private
   network such as WireGuard.
 - Whoever has a copy of the relay's file cannot read encrypted records or call your relay, but can pose
-  as it. Protect the file and its backups.
-- A space holds up to 1 GiB. After that, larger and new records are `refused`.
+  as it and see the names of spaces and devices. Keep the file, its backups and links in a folder that other
+  users of the computer cannot open.
+- A space holds up to 1 GiB, and every record counts for about 1 KiB more than its size. After that, larger
+  and new records are `refused`.
 
 To back it up, use this command, also while the relay is running. Do not copy the file yourself: the
 newest records may be in another one beside it.
@@ -285,21 +290,23 @@ let db = Syncato::open("todo.db", Key::none())?;
 
 Anyone who can reach the file or the relay can read unencrypted records **and change them unnoticed**,
 so protect both. A program without the key can sync with the same relay by using `Key::none()` and a link
-made with `syncato-relay add` and `--sync-only`. It gets only the unencrypted records, cannot replace an
-encrypted one, and cannot add or remove devices.
+made with `syncato-relay add` and `--sync-only`. It also receives the encrypted records, but cannot read
+them and counts them as `damaged`. The relay refuses encrypted records from it and does not let it replace
+one, and it cannot add or remove devices.
 
 Before the first sync, call `db.collection::<Photo>()`. Unencrypted records of a kind that your app has
 never asked for are refused and count as `damaged`. They arrive with the next sync after you ask.
 
 Decide before you save the first record. To change your mind about one kind, keep the old struct, declare
 a new one with another collection name and copy the records. For a whole database, copy them to a new
-file. Readable copies stay in the file and on the relay until you delete the old records forever and
-sync.
+file. Readable copies stay in the file and on the relay until you delete the old records forever, sync and
+close the database in every program.
 
 ### Change a struct later
 
 You can add and remove fields. A field that a stored record does not have reads as empty, zero, `false`
-or `None`, and a field that this version does not know is kept. Do not rename a field or change its
+or `None`, and a field that this version does not know is kept. It still counts towards the 1 MiB that a
+record can hold. Do not rename a field or change its
 type: add a new one instead.
 
 ## What the file protects
@@ -313,8 +320,8 @@ can be recognised as such.
 They can also see which records are waiting to sync. A relay sees how large each record is and when it
 changes, but not its collection. It also knows which device sent it and from which address.
 
-Someone who can change the file can remove a record or put back an old copy of one without being
-noticed. So can a relay, but it cannot make a device forget an edit that the device already has.
+Someone who can change the file can remove a record, put back an old copy of one or keep one from syncing
+without being noticed. So can a relay, but it cannot make a device forget an edit that the device already has.
 
 ### Back up the file
 
@@ -328,7 +335,8 @@ A copy from before `replace_key` can no longer sync. Its records are still there
 ### Deal with damage
 
 `to_vec` fails if any record in the collection cannot be read. To show the others, use
-`to_vec_partial`, which returns the readable records and an error for each of the rest.
+`to_vec_partial`, which returns the readable records and an error for each of the rest. The next sync then
+gets a good copy from the relay, if it has one.
 
 ## Your own storage
 

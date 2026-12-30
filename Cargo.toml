@@ -3,11 +3,13 @@ name = "syncato"
 description = "Encrypted, offline-first records for Rust applications, built to sync between one person's devices."
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/sylcyn/syncato"
 readme = "README.md"
-publish = false
+keywords = ["sync", "offline-first", "local-first", "encryption", "sqlite"]
+categories = ["database", "cryptography", "network-programming"]
+include = ["/src", "/examples", "/tests", "/LICENSE", "/README.md"]
 
 [package.metadata.docs.rs]
 all-features = true
