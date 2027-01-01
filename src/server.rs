@@ -1250,6 +1250,9 @@ mod tests {
         let mut inside = Vec::new();
         for _ in 0..2 * MAX_STRANGERS {
             let stranger = call()?;
+            // Set now, because macOS refuses it once the connection has ended.
+            let wait = Some(Duration::from_millis(1));
+            stranger.set_read_timeout(wait).map_err(Error::relay)?;
             seats.welcome(&stranger);
             inside.push(stranger);
         }
@@ -1261,10 +1264,6 @@ mod tests {
         assert!(waits.join().is_ok());
 
         // The oldest were hung up on, and the newest were not.
-        for stranger in &inside {
-            let wait = Some(Duration::from_millis(1));
-            stranger.set_read_timeout(wait).map_err(Error::relay)?;
-        }
         let ended = |stranger: &Arc<TcpStream>| matches!((&**stranger).read(&mut [0]), Ok(0));
         assert!(inside[..=MAX_STRANGERS].iter().all(ended));
         assert!(!inside[MAX_STRANGERS + 1..].iter().any(ended));
