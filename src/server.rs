@@ -24,7 +24,7 @@ use crate::wire::{List, Order, Request, UNKNOWN_REQUEST, write_reply, write_welc
 /// `records` has row IDs because SQLite would otherwise use a whole page for each record above 1,000
 /// bytes. `last` is the newest version, and `runs` holds every start with the first version that it could
 /// give out. `replaces` is the key that a device had until now, see [`settle`]. `setter` is the device that
-/// set the recovery code.
+/// set the recovery code, or empty once the code was used.
 const FILE: Kind = Kind {
     // "SynR" in ASCII.
     application_id: 0x5379_6e52,
@@ -267,9 +267,10 @@ impl RelayServer {
             let talk = move || {
                 let (server, keys, seats, on_error) = &*own;
                 let stream = caller;
+                // Also after a panic, or the seats would run out.
+                let _gone = Stranger(seats, &stream);
                 // An error here ends the connection. The device tries again.
                 drop(server.talk(&stream, keys, seats, on_error));
-                seats.forget(&stream);
             };
             if let Err(e) = thread::Builder::new().spawn(talk) {
                 shared.2.forget(&stream);
@@ -618,7 +619,7 @@ fn admit(
 }
 
 /// Returns false if there is none with that name. A recovery code that the device set goes with it, or it
-/// could use that to come back.
+/// could use that to come back. One without a setter was used already, and may be that of this device too.
 fn remove(tx: &Transaction<'_>, space: i64, name: &str) -> Result<bool, Error> {
     let sql = "SELECT key FROM devices WHERE space = ?1 AND name = ?2 AND name <> ''";
     let key = tx.query_row(sql, params![space, name], |row| row.get(0));
@@ -626,7 +627,8 @@ fn remove(tx: &Transaction<'_>, space: i64, name: &str) -> Result<bool, Error> {
     let Some(key) = key else {
         return Ok(false);
     };
-    tx.execute("DELETE FROM recovery WHERE setter = ?1", [key])?;
+    let sql = "DELETE FROM recovery WHERE space = ?1 AND setter IN (?2, X'')";
+    tx.execute(sql, params![space, key])?;
     // Including the key that was about to take the place of this one.
     let sql = "DELETE FROM devices WHERE key = ?1 OR replaces = ?1";
     tx.execute(sql, [key])?;
@@ -660,11 +662,14 @@ fn recover(tx: &Transaction<'_>, caller: &PublicKey, order: &Order) -> Result<Ve
         return Ok(vec![sealed]);
     };
     // The new phone may well have the name of the lost one. If it is there already, it only asks again.
-    // The code then stays with the device that set it, and goes when that one is removed.
     if space_of(tx, device).is_err() {
+        // The code must outlast the old device, because an answer that gets lost makes this one ask again.
         let sql = "UPDATE recovery SET setter = ?2 WHERE space = ?1";
         tx.execute(sql, params![space, device])?;
         remove(tx, space, name)?;
+        // The relay cannot tell whether a lost device used the code to let in one that stays. So it
+        // belongs to nobody now, and goes with the next device that is removed.
+        tx.execute("UPDATE recovery SET setter = X'' WHERE space = ?1", [space])?;
     }
     admit(tx, space, device, name, Rights::Manage)?;
     Ok(Vec::new())
@@ -797,6 +802,14 @@ struct Seats {
 }
 
 struct Seat<'a>(&'a Seats, PublicKey);
+
+struct Stranger<'a>(&'a Seats, &'a Arc<TcpStream>);
+
+impl Drop for Stranger<'_> {
+    fn drop(&mut self) {
+        self.0.forget(self.1);
+    }
+}
 
 impl Seats {
     /// Hangs up on the oldest stranger if there are too many. Waits if many of those are still ending.
@@ -1287,6 +1300,31 @@ mod tests {
         server.obey(&laptop, Order::Remove("removed".into()))?;
         let back = server.obey(&code, Order::Recover([4; 32], "back".into()));
         assert!(matches!(back, Err(Error::NotAllowed)), "{back:?}");
+
+        // A new phone with the name of the old one may ask twice, because an answer can get lost.
+        server.obey(&laptop, Order::SetRecovery(code, vec![0; 64]))?;
+        for _ in 0..2 {
+            server.obey(&code, Order::Recover(laptop, "laptop".into()))?;
+            server.obey(&code, Order::Recover([6; 32], "laptop".into()))?;
+        }
+        server.obey(&code, Order::Recover(laptop, "laptop".into()))?;
+
+        // Nor by removing that one first, which makes the code let it in again.
+        let removed = [5; 32];
+        for shut_out in [Order::Remove("removed".into()), Order::Alone] {
+            server.write(|tx| {
+                let space = space_of(tx, &laptop)?;
+                admit(tx, space, &removed, "removed", Rights::Manage)
+            })?;
+            server.obey(&removed, Order::SetRecovery(code, vec![0; 64]))?;
+            server.obey(&removed, Order::Remove("laptop".into()))?;
+            for _ in 0..2 {
+                server.obey(&code, Order::Recover(laptop, "laptop".into()))?;
+            }
+            server.obey(&laptop, shut_out)?;
+            let back = server.obey(&code, Order::Recover([4; 32], "back".into()));
+            assert!(matches!(back, Err(Error::NotAllowed)), "{back:?}");
+        }
         Ok(())
     }
 

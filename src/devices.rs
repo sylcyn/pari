@@ -122,7 +122,8 @@ impl Pari {
 
     /// Shuts a device out that was sold or wiped. Returns false if there is none with that name.
     ///
-    /// If it has set the recovery code, that stops working too. It keeps the key, and devices that it let
+    /// If it has set the recovery code, or that was used before, the code stops working too. Set a new one
+    /// then, see [`Self::has_recovery_code`]. The device keeps the key, and devices that it let
     /// in stay. So if it may be in the wrong hands, use [`Self::replace_key`] instead.
     pub fn remove_device(&self, name: &str) -> Result<bool, Error> {
         let order = Order::Remove(name.to_owned());

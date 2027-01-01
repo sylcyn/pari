@@ -48,6 +48,21 @@ fn join(server: &RelayServer, space: &str, name: &str, at: SocketAddr) -> Result
     Ok(Relay::new(link.as_str())?)
 }
 
+/// More than the relay keeps, and than it lets end at once.
+#[test]
+fn silent_strangers_do_not_keep_a_device_waiting() -> Result {
+    let folder = Folder::new()?;
+    let (server, at) = serve(&folder.file("relay.db"))?;
+    let mut relay = join(&server, "todo", "phone", at)?;
+    let silent = (0..300).map(|_| TcpStream::connect(at));
+    let silent = silent.collect::<std::io::Result<Vec<_>>>()?;
+    let started = Instant::now();
+    device()?.0.sync_with(&mut relay)?;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(silent);
+    Ok(())
+}
+
 #[test]
 fn devices_sync_over_the_network_and_a_removed_one_is_shut_out() -> Result {
     let folder = Folder::new()?;

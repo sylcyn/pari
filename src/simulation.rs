@@ -676,6 +676,46 @@ fn a_record_from_a_newer_app_is_left_alone_and_holds_up_no_edit() -> Result<(), 
     Ok(())
 }
 
+/// The damaged row must not stay among the records of its old collection.
+#[test]
+fn a_damaged_record_that_was_moved_elsewhere_is_repaired() -> Result<(), Error> {
+    let relay = &mut MemoryRelay::new()?;
+    let key = Key::from_bytes([1; 32])?;
+    let disk = Disk {
+        rows: Arc::default(),
+        failing: Arc::default(),
+    };
+    let device = Device::start(&key, disk, 0)?;
+    let id = device.tasks().add(&Task {
+        title: "a".into(),
+        done: false,
+        priority: 0,
+    })?;
+    device.db.sync_with(relay)?;
+
+    let secrets = crate::key::Secrets::new(&key);
+    let row = secrets.hide("record", id.as_bytes());
+    let data = secrets.seal(&row, &State::new(id, "zoo").to_bytes()?)?;
+    let replaces = 1;
+    let moved = Upload {
+        row,
+        replaces,
+        data,
+    };
+    relay.push(&Checkpoint::default(), &[moved])?;
+    let group = secrets.hide("collection", b"tasks");
+    lock(&device.disk.rows).write(&mut |rows| {
+        let mut damaged = rows.get(&row)?.ok_or(Error::Damaged)?;
+        damaged.data = vec![1, 2, 3];
+        rows.put(&row, &group, damaged)
+    })?;
+    let count = || device.tasks().query().count();
+    assert!(matches!(count(), Err(Error::Damaged)));
+    device.db.sync_with(relay)?;
+    assert_eq!(count()?, 0);
+    Ok(())
+}
+
 crate::record! {
     struct Photo in unencrypted "photos" { title: String }
 }

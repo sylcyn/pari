@@ -430,11 +430,9 @@ impl Pari {
                 data,
             }
         };
-        if ours
-            .as_ref()
-            .is_some_and(|ours| ours.collection != merged.collection)
-        {
-            // `put` does not move a row to another group.
+        let stays = |ours: &State| ours.collection == merged.collection;
+        if old.is_some() && !ours.as_ref().is_some_and(stays) {
+            // `put` does not move a row to another group, and nobody knows that of a damaged one.
             rows.remove(id)?;
         }
         rows.put(id, &self.group(&merged), row)?;

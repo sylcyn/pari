@@ -205,9 +205,10 @@ db.sync()?;
 
 `replace_key` cancels the code, because a lost device could have set one of its own. Generate a new one
 afterwards and let the user destroy the old one. With the old one again, a dishonest relay could bring back
-the key that the lost device knows. Removing the device that set
-the code cancels it too. `db.has_recovery_code()` tells whether there is one. Two apps on one relay need
-different codes.
+the key that the lost device knows.
+
+Removing the device that set the code cancels it too. Once a code was used, removing any device does.
+`db.has_recovery_code()` tells whether there is one. Two apps on one relay need different codes.
 
 Without a device and without a code, the records on the relay cannot be read. There is no other way in.
 
@@ -265,6 +266,8 @@ To restore a backup:
    replaced the key, and use `pari-relay add` to give it a new link.
 5. Start the relay. Your devices notice what it lacks and send it. After step 4, first call `connect` with
    the new link on that device, then `replace_key`, and add the others again.
+6. Set a new recovery code right away. The one from the time of the backup works again, and later ones do
+   not.
 
 If the relay runs in a virtual machine that you set back to a snapshot, restart the relay in it.
 

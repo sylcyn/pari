@@ -287,12 +287,15 @@ fn read(mut stream: &TcpStream, mut out: &mut [u8], deadline: Instant) -> Result
         if left.is_zero() {
             return Err(ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(left))?;
+        // On Windows, a read that waits does not notice that the relay hangs up, so look again often.
+        stream.set_read_timeout(Some(left.min(Duration::from_millis(100))))?;
         match stream.read(out) {
             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
             Ok(len) => out = &mut out[len..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Err(e) => match e.kind() {
+                ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock => {}
+                _ => return Err(e),
+            },
         }
     }
     Ok(())
