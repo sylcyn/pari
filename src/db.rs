@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::error::Error;
 use crate::id::{Id, now_ms};
 use crate::key::{Key, Secrets, random};
-use crate::query::Query;
+use crate::query::{Loaded, Query};
 use crate::record::{MAX_RECORD_BYTES, Record, State};
 use crate::store::{MemoryStore, Row, RowId, Rows, Store, Work};
 use crate::sync::{Checkpoint, Line, Mark};
@@ -567,6 +567,50 @@ impl Pari {
             .transpose()
     }
 
+    /// Every record of a kind as it is stored, and what opens them.
+    fn sealed<T: Record>(&self, rows: &mut dyn Rows) -> Result<Sealed, Error> {
+        let unencrypted = self.unencrypted::<T>();
+        let mut found = Vec::new();
+        let group = self.group_named(T::COLLECTION, unencrypted);
+        rows.data(&group, &mut |row, sealed| {
+            found.push((row, sealed.to_vec()));
+            Ok(())
+        })?;
+        Ok((self.secrets(unencrypted), found))
+    }
+
+    /// Opens the records that are or are not in the trash. `chosen` is what came of [`Self::choose`].
+    fn unseal<T: Record>(
+        &self,
+        chosen: Result<(), Error>,
+        (secrets, found): Sealed,
+        trashed: bool,
+    ) -> Result<Loaded<T>, Error> {
+        let mut errors = Vec::new();
+        match chosen {
+            // Those saved with this choice can still be read, for example to copy them.
+            Err(Error::EncryptionChanged) => errors.push(Error::EncryptionChanged),
+            result => result?,
+        }
+        let read = |row: &RowId, sealed: &[u8]| {
+            let state = state_as(&secrets, self.unencrypted::<T>(), row, sealed)?;
+            if state.collection != T::COLLECTION {
+                return Err(Error::Damaged);
+            }
+            let wanted = !state.deleted && state.trashed() == trashed;
+            wanted.then(|| Item::new(&state)).transpose()
+        };
+        let mut items = Vec::with_capacity(found.len());
+        for (row, sealed) in found {
+            match self.noted(read(&row, &sealed)) {
+                Ok(item) => items.extend(item),
+                Err(e) => errors.push(e),
+            }
+        }
+        items.sort_unstable_by_key(|item| item.id);
+        Ok((items, errors))
+    }
+
     /// Calls the hooks. Not while holding the list, so that a hook can add another.
     pub(crate) fn report(&self, change: &Change) {
         let hooks = lock(&self.0.hooks).clone();
@@ -575,6 +619,8 @@ impl Pari {
         }
     }
 }
+
+type Sealed = (Arc<Secrets>, Vec<(RowId, Vec<u8>)>);
 
 fn state_as(
     secrets: &Secrets,
@@ -852,6 +898,18 @@ impl Transaction<'_> {
         })
     }
 
+    /// See [`Collection::query`]. It sees the changes that this transaction has made so far, and nothing
+    /// else can change a record between the search and the end of the transaction.
+    pub fn query<'q, T: Record + 'q>(&'q mut self) -> Query<'q, T> {
+        Query::new(move |trashed| {
+            self.step(|db, rows| {
+                let chosen = db.choose_in(rows, T::COLLECTION, T::UNENCRYPTED);
+                let sealed = db.sealed::<T>(rows)?;
+                db.unseal(chosen, sealed, trashed)
+            })
+        })
+    }
+
     /// See [`Collection::update`].
     pub fn update<T: Record>(&mut self, id: Id, edit: impl FnOnce(&mut T)) -> Result<(), Error> {
         let device = self.db.0.device;
@@ -993,44 +1051,12 @@ impl<T: Record> Collection<T> {
     where
         T: 'a,
     {
-        Query::new(self.clone())
-    }
-
-    /// Every record that is or is not in the trash, oldest first, and an error for each that could
-    /// not be read.
-    pub(crate) fn load(&self, trashed: bool) -> Result<(Vec<Item<T>>, Vec<Error>), Error> {
-        let unencrypted = self.db.unencrypted::<T>();
-        let (mut found, mut errors) = (Vec::new(), Vec::new());
-        match self.db.choose(T::COLLECTION, T::UNENCRYPTED) {
-            // Those saved with this choice can still be read, for example to copy them.
-            Err(Error::EncryptionChanged) => errors.push(Error::EncryptionChanged),
-            result => result?,
-        }
-        let secrets = self.db.read(|rows| {
-            let group = self.db.group_named(T::COLLECTION, unencrypted);
-            rows.data(&group, &mut |row, sealed| {
-                found.push((row, sealed.to_vec()));
-                Ok(())
-            })?;
-            Ok(self.db.secrets(unencrypted))
-        })?;
-        let read = |row: &RowId, sealed: &[u8]| {
-            let state = state_as(&secrets, unencrypted, row, sealed)?;
-            if state.collection != T::COLLECTION {
-                return Err(Error::Damaged);
-            }
-            let wanted = !state.deleted && state.trashed() == trashed;
-            wanted.then(|| Item::new(&state)).transpose()
-        };
-        let mut items = Vec::with_capacity(found.len());
-        for (row, sealed) in found {
-            match self.db.noted(read(&row, &sealed)) {
-                Ok(item) => items.extend(item),
-                Err(e) => errors.push(e),
-            }
-        }
-        items.sort_unstable_by_key(|item| item.id);
-        Ok((items, errors))
+        let db = self.db.clone();
+        Query::new(move |trashed| {
+            let chosen = db.choose(T::COLLECTION, T::UNENCRYPTED);
+            let sealed = db.read(|rows| db.sealed::<T>(rows))?;
+            db.unseal(chosen, sealed, trashed)
+        })
     }
 }
 

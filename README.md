@@ -54,7 +54,8 @@ let next = tasks
 - The compiler checks queries, so a misspelt field does not build.
 - `Pari` can be cloned and used from any thread.
 - A field can be text, an `i64` or smaller integer, an `f64`, a `bool`, bytes, a list of texts or an `Option` of these. Use
-  `Option<Id>` to point to another record, and implement `Field` for your own types.
+  `Option<Id>` to point to another record or `Vec<Id>` for several, and implement `Field` for your own types.
+- A list is one value: if two devices change the same one before they sync, the later change wins.
 
 To try it, clone this repository and run `cargo run --example todo -- "Buy milk"`.
 
@@ -113,7 +114,19 @@ db.transaction(|tx| {
 })?;
 ```
 
-Hooks run afterwards. Another device may get the records one after the other.
+A search inside it also finds what it has changed so far, and nothing can change in between:
+
+```rust
+db.transaction(|tx| {
+    for task in tx.query::<Task>().filter(|t| t.project == Some(id)).to_vec()? {
+        tx.trash::<Task>(task.id())?;
+    }
+    tx.trash::<Project>(id)
+})?;
+```
+
+Hooks run afterwards. Another device may get the records one after the other, and can add a task to the
+project before it hears that the project is gone.
 
 ### Keep a record that exists once
 

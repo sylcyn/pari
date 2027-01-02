@@ -485,3 +485,66 @@ fn a_name_always_leads_to_the_same_record() -> Result {
     assert!(missing(tasks.get_or_add("inbox", &task("Inbox"))));
     Ok(())
 }
+
+#[test]
+fn a_transaction_finds_what_it_has_changed() -> Result {
+    let db = db()?;
+    let tasks = db.collection::<Task>();
+    let project = tasks.add(&task("project"))?;
+    let child = Task {
+        parent: Some(project),
+        ..task("child")
+    };
+    tasks.add(&child)?;
+    let trashed = db.transaction(|tx| {
+        tx.add(&child)?;
+        let children = tx.query::<Task>().filter(|t| t.parent == Some(project));
+        let children = children.to_vec()?;
+        for child in &children {
+            tx.trash::<Task>(child.id())?;
+        }
+        tx.trash::<Task>(project)?;
+        assert_eq!(tx.query::<Task>().count()?, 0);
+        assert_eq!(tx.query::<Task>().in_trash().count()?, 3);
+        Ok(children.len())
+    })?;
+    assert_eq!((trashed, tasks.query().in_trash().count()?), (2, 3));
+
+    let undone = db.transaction(|tx| {
+        tx.restore::<Task>(project)?;
+        assert!(tx.query::<Task>().first()?.is_some());
+        Err::<(), _>(Error::InvalidId)
+    });
+    assert!(undone.is_err());
+    assert_eq!(tasks.query().count()?, 0);
+    Ok(())
+}
+
+mod links {
+    use super::*;
+
+    record! { pub struct One in "links" { pub to: Option<Id> } }
+    record! { pub struct Many in "links" { pub to: Vec<Id> } }
+    record! { pub struct Raw in "links" { pub to: Vec<u8> } }
+
+    #[test]
+    fn a_record_can_point_to_several_and_to_one_before_that() -> Result {
+        let db = db()?;
+        let (a, b) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
+        let many = db.collection::<Many>();
+        let id = many.add(&Many { to: vec![b, a, b] })?;
+        let links =
+            |id| -> std::result::Result<_, Error> { Ok(many.get(id)?.map(|m| m.to.clone())) };
+        assert_eq!(links(id)?, Some(vec![b, a, b]));
+        many.update(id, |m| m.to.clear())?;
+        assert_eq!(links(id)?, Some(vec![]));
+
+        for (to, expected) in [(None, vec![]), (Some(a), vec![a])] {
+            let id = db.collection().add(&One { to })?;
+            assert_eq!(links(id)?, Some(expected));
+        }
+        let id = db.collection().add(&Raw { to: vec![1; 17] })?;
+        assert!(links(id).is_err());
+        Ok(())
+    }
+}

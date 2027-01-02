@@ -137,6 +137,25 @@ impl Field for Option<Id> {
     }
 }
 
+/// Points to several records. A field that used to be `Option<Id>` keeps its link.
+impl Field for Vec<Id> {
+    fn to_value(&self) -> Value {
+        Value::Bytes(self.iter().flat_map(Id::as_bytes).copied().collect())
+    }
+
+    fn from_value(value: Option<&Value>) -> Option<Self> {
+        match value {
+            None | Some(Value::Null) => Some(Self::new()),
+            Some(Value::Bytes(ids)) => {
+                let (ids, rest) = ids.as_chunks();
+                rest.is_empty()
+                    .then(|| ids.iter().copied().map(Id::from_bytes).collect())
+            }
+            Some(_) => None,
+        }
+    }
+}
+
 impl Value {
     /// Every kind above 6 has its length in front, so that older versions can keep what they do not know.
     /// It must also be ordered by its bytes, as they do.

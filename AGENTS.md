@@ -53,7 +53,8 @@ Explain the choice, recommend one and ask. Do not decide these silently:
 
 - Give a field one meaning. Two devices can edit different fields of a record at once and both edits
   stay, but in one field the later edit wins.
-- Use `Option<Id>` to point to another record. It may be missing, because it can be deleted elsewhere.
+- Use `Option<Id>` to point to another record, or `Vec<Id>` for several. It may be missing, because it can be
+  deleted elsewhere.
 - Keep collection names fixed and never use one for two structs.
 - Add fields, but do not rename them or change their type. See
   [Change a struct later](README.md#change-a-struct-later).
