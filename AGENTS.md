@@ -38,6 +38,8 @@ Explain the choice, recommend one and ask. Do not decide these silently:
 | To | Use |
 | --- | --- |
 | Keep records in one file | `Pari::open` and `record!`. Start here. |
+| Save several records together | [`transaction`](README.md#save-several-records-in-one-step) |
+| Keep settings, or anything that exists once | [`get_or_add`](README.md#keep-a-record-that-exists-once) |
 | Show a list | [`query`](README.md#use) |
 | Edit in a form that stays open | [`get` and `save`](README.md#edit-a-record-that-stays-open) |
 | Refresh the screen after a sync | [`on_change`](README.md#react-to-changes) |
@@ -67,8 +69,8 @@ Explain the choice, recommend one and ask. Do not decide these silently:
   with a code from a device of their own.
 - Call `sync`, `join`, `recover` and the other calls that use the relay on another thread than the one
   that draws the app.
-- Do not call the database inside the closure of `update` or wait there for another thread, and use the `db`
-  that a hook is given.
+- Do not call the database inside the closure of `update` or `transaction`, or wait there for another
+  thread, and use the `db` that a hook is given.
 - Open each file once and clone `Pari` to share it.
 - Do not claim more than Pari does. A lost device keeps what it already had, and a relay can hold
   records back.

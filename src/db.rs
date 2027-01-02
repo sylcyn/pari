@@ -305,29 +305,47 @@ impl Pari {
     /// Notes in the file whether a collection is encrypted. Fails if it has records that were saved
     /// with another choice, because they would seem to be gone.
     fn choose(&self, collection: &str, unencrypted: bool) -> Result<(), Error> {
-        if !self.encrypts() {
+        let done = self.read(|rows| self.chosen(rows, collection, unencrypted))?;
+        if done {
             return Ok(());
         }
-        let check = |rows: &mut dyn Rows| {
-            let other = self.group_named(collection, !unencrypted);
-            rows.data(&other, &mut |_, _| Err(Error::EncryptionChanged))
-        };
-        if self.accepts(collection) == unencrypted {
-            return self.read(check);
+        self.write(|rows| self.choose_in(rows, collection, unencrypted))
+    }
+
+    /// Whether [`Self::choose`] has nothing to note.
+    fn chosen(
+        &self,
+        rows: &mut dyn Rows,
+        collection: &str,
+        unencrypted: bool,
+    ) -> Result<bool, Error> {
+        if !self.encrypts() {
+            return Ok(true);
         }
-        self.write(|rows| {
-            check(rows)?;
-            let mut about = self.about(rows)?;
-            if unencrypted {
-                about.unencrypted.insert(collection.to_owned());
-                // Its records were refused until now, so the next sync fetches everything again.
-                about.since = 0;
-            } else {
-                about.unencrypted.remove(collection);
-            }
-            self.set_about(rows, &about)
-        })?;
-        self.place().map(drop)
+        let other = self.group_named(collection, !unencrypted);
+        rows.data(&other, &mut |_, _| Err(Error::EncryptionChanged))?;
+        Ok(self.accepts(collection) == unencrypted)
+    }
+
+    fn choose_in(
+        &self,
+        rows: &mut dyn Rows,
+        collection: &str,
+        unencrypted: bool,
+    ) -> Result<(), Error> {
+        if self.chosen(rows, collection, unencrypted)? {
+            return Ok(());
+        }
+        let mut about = self.about(rows)?;
+        if unencrypted {
+            about.unencrypted.insert(collection.to_owned());
+            // Its records were refused until now, so the next sync fetches everything again.
+            about.since = 0;
+        } else {
+            about.unencrypted.remove(collection);
+        }
+        self.set_about(rows, &about)?;
+        self.refresh(rows)
     }
 
     /// Lets the unencrypted collections in that the app has asked for.
@@ -432,6 +450,26 @@ impl Pari {
         })
     }
 
+    /// Changes the address in the link, while no sync is running.
+    #[cfg(feature = "relay")]
+    pub(crate) fn change_link(
+        &self,
+        change: impl FnOnce(&str) -> Result<crate::Link, Error>,
+    ) -> Result<(), Error> {
+        if self.0.store.is_mine() {
+            return Err(Error::Busy);
+        }
+        self.0.relay.enter(|open| {
+            *open = None;
+            self.write(|rows| {
+                let mut about = self.about(rows)?;
+                let link = change(about.link.as_ref().ok_or(Error::NotConnected)?)?;
+                about.link = Some(Zeroizing::new(link.as_str().to_owned()));
+                self.set_about(rows, &about)
+            })
+        })
+    }
+
     /// Saves every record under another key, all in one step with the key itself and the link. The
     /// next sync compares everything again.
     #[cfg(feature = "relay")]
@@ -469,55 +507,64 @@ impl Pari {
         })
     }
 
-    /// Changes one record in one step. `change` returns what it did, or `None` for nothing.
-    fn edit<T: Record>(
+    /// Saves several changes in one step: either all of them or, if `work` returns an error or panics,
+    /// none.
+    ///
+    /// ```
+    /// # use pari::{Error, Id, Key, Pari, record};
+    /// # record! { pub struct Project in "projects" { pub name: String } }
+    /// # record! { pub struct Task in "tasks" { pub title: String, pub project: Option<Id> } }
+    /// # fn main() -> Result<(), Error> {
+    /// # let db = Pari::in_memory(Key::generate()?)?;
+    /// db.transaction(|tx| {
+    ///     let project = Some(tx.add(&Project { name: "Move".into() })?);
+    ///     tx.add(&Task { title: "Rent a van".into(), project })?;
+    ///     tx.add(&Task { title: "Pack".into(), project })
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The step is one on this device. Another device can get the records in several parts, for example
+    /// when its sync is interrupted.
+    ///
+    /// Inside `work` use only `tx`. What [`Self::collection`] warns about in
+    /// [`update`](Collection::update) holds here too. Hooks are called afterwards.
+    pub fn transaction<R>(
         &self,
-        id: Id,
-        new: bool,
-        change: impl FnOnce(&mut State) -> Result<Option<ChangeKind>, Error>,
-    ) -> Result<(), Error> {
-        let unencrypted = self.unencrypted::<T>();
-        self.choose(T::COLLECTION, T::UNENCRYPTED)?;
-        let done = self.write(|rows| {
-            let row = self.row(id, unencrypted);
-            let old = rows.get(&row)?;
-            let read =
-                |old: &Row| state_as(&self.secrets(unencrypted), unencrypted, &row, &old.data);
-            let mut state = match &old {
-                Some(old) => self.noted(read(old))?,
-                None if new => State::new(id, T::COLLECTION),
-                None => return Err(Error::NotFound(id)),
+        work: impl FnOnce(&mut Transaction<'_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let (result, changes) = self.write(|rows| {
+            let mut tx = Transaction {
+                db: self,
+                rows,
+                changes: Vec::new(),
+                failed: false,
             };
-            state.unencrypted = unencrypted;
-            if state.deleted || state.collection != T::COLLECTION {
-                return Err(Error::NotFound(id));
-            }
-            let before = state.clone();
-            let Some(kind) = change(&mut state)? else {
-                return Ok(None);
-            };
-            // Only edits count. A record can grow past this when devices merge, or in the trash.
-            let edited = matches!(kind, ChangeKind::Added | ChangeKind::Updated);
-            if edited {
-                let size = state.to_bytes()?.len();
-                if size > MAX_RECORD_BYTES && size >= before.to_bytes()?.len() {
-                    return Err(Error::TooLarge);
-                }
-            }
-            let data = self.seal(&row, &state)?;
-            let mark = Mark::edited(old.as_ref());
-            rows.put(&row, &self.group(&state), Row { data, mark })?;
-            Ok(Some(kind))
+            let result = work(&mut tx)?;
+            tx.check()?;
+            Ok((result, tx.changes))
         })?;
-        if let Some(kind) = done {
-            self.report(&Change {
-                id,
-                collection: T::COLLECTION.to_owned(),
-                kind,
-                from_sync: false,
-            });
+        for change in &changes {
+            self.report(change);
         }
-        Ok(())
+        Ok(result)
+    }
+
+    /// Reads one record, unless it is in the trash, was deleted or belongs to another collection.
+    fn find<T: Record>(&self, rows: &mut dyn Rows, id: Id) -> Result<Option<Item<T>>, Error> {
+        let unencrypted = self.unencrypted::<T>();
+        let row = self.row(id, unencrypted);
+        let found = rows.get(&row)?;
+        let secrets = self.secrets(unencrypted);
+        let read = |found: Row| state_as(&secrets, unencrypted, &row, &found.data);
+        let state = self.noted(found.map(read).transpose())?;
+        let here =
+            |state: &State| !state.deleted && !state.trashed() && state.collection == T::COLLECTION;
+        state
+            .filter(here)
+            .map(|state| Item::new(&state))
+            .transpose()
     }
 
     /// Calls the hooks. Not while holding the list, so that a hook can add another.
@@ -692,6 +739,189 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Several changes that are saved in one step. Get it from [`Pari::transaction`].
+///
+/// The methods do the same as those of [`Collection`]. Where the kind of record is not clear from what
+/// you pass, name it: `tx.trash::<Task>(id)?`.
+pub struct Transaction<'a> {
+    db: &'a Pari,
+    rows: &'a mut (dyn Rows + 'a),
+    changes: Vec<Change>,
+    /// Whether the store failed. It may have dropped the changes before that, so none may follow.
+    failed: bool,
+}
+
+impl Transaction<'_> {
+    fn check(&self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::store("an earlier step of the transaction failed"));
+        }
+        Ok(())
+    }
+
+    fn step<R>(
+        &mut self,
+        work: impl FnOnce(&Pari, &mut dyn Rows) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        self.check()?;
+        let result = work(self.db, &mut *self.rows);
+        self.failed = matches!(result, Err(Error::Store(_)));
+        result
+    }
+
+    /// Changes one record. `change` returns what it did, or `None` for nothing.
+    fn edit<T: Record>(
+        &mut self,
+        id: Id,
+        new: bool,
+        change: impl FnOnce(&mut State) -> Result<Option<ChangeKind>, Error>,
+    ) -> Result<(), Error> {
+        let done = self.step(|db, rows| {
+            let unencrypted = db.unencrypted::<T>();
+            db.choose_in(rows, T::COLLECTION, T::UNENCRYPTED)?;
+            let row = db.row(id, unencrypted);
+            let old = rows.get(&row)?;
+            let read = |old: &Row| state_as(&db.secrets(unencrypted), unencrypted, &row, &old.data);
+            let mut state = match &old {
+                Some(old) => db.noted(read(old))?,
+                None if new => State::new(id, T::COLLECTION),
+                None => return Err(Error::NotFound(id)),
+            };
+            state.unencrypted = unencrypted;
+            if state.deleted || state.collection != T::COLLECTION {
+                return Err(Error::NotFound(id));
+            }
+            let before = state.clone();
+            let Some(kind) = change(&mut state)? else {
+                return Ok(None);
+            };
+            // Only edits count. A record can grow past this when devices merge, or in the trash.
+            let edited = matches!(kind, ChangeKind::Added | ChangeKind::Updated);
+            if edited {
+                let size = state.to_bytes()?.len();
+                if size > MAX_RECORD_BYTES && size >= before.to_bytes()?.len() {
+                    return Err(Error::TooLarge);
+                }
+            }
+            let data = db.seal(&row, &state)?;
+            let mark = Mark::edited(old.as_ref());
+            rows.put(&row, &db.group(&state), Row { data, mark })?;
+            Ok(Some(kind))
+        })?;
+        self.changes.extend(done.map(|kind| Change {
+            id,
+            collection: T::COLLECTION.to_owned(),
+            kind,
+            from_sync: false,
+        }));
+        Ok(())
+    }
+
+    /// See [`Collection::add`].
+    pub fn add<T: Record>(&mut self, value: &T) -> Result<Id, Error> {
+        let (id, device) = (Id::new()?, self.db.0.device);
+        self.edit::<T>(id, true, |state| {
+            state.set(value.fields(), now_ms(), device)?;
+            Ok(Some(ChangeKind::Added))
+        })?;
+        Ok(id)
+    }
+
+    /// See [`Collection::get_or_add`].
+    pub fn get_or_add<T: Record>(&mut self, name: &str, value: &T) -> Result<Item<T>, Error> {
+        let (id, device) = (Id::named(T::COLLECTION, name), self.db.0.device);
+        if let Some(item) = self.get(id)? {
+            return Ok(item);
+        }
+        self.edit::<T>(id, true, |state| {
+            if state.trashed() {
+                return Err(Error::NotFound(id));
+            }
+            // Any edit is later than this one, so it never undoes one that another device has made.
+            state.set(value.fields(), 0, device)?;
+            Ok(Some(ChangeKind::Added))
+        })?;
+        self.get(id)?.ok_or(Error::NotFound(id))
+    }
+
+    /// See [`Collection::get`]. It sees the changes that this transaction has made so far.
+    pub fn get<T: Record>(&mut self, id: Id) -> Result<Option<Item<T>>, Error> {
+        self.step(|db, rows| {
+            db.choose_in(rows, T::COLLECTION, T::UNENCRYPTED)?;
+            db.find(rows, id)
+        })
+    }
+
+    /// See [`Collection::update`].
+    pub fn update<T: Record>(&mut self, id: Id, edit: impl FnOnce(&mut T)) -> Result<(), Error> {
+        let device = self.db.0.device;
+        self.edit::<T>(id, false, |state| {
+            if state.trashed() {
+                return Err(Error::NotFound(id));
+            }
+            let mut item = Item::<T>::new(state)?;
+            edit(&mut item.value);
+            set(state, item.changes(), device)
+        })
+    }
+
+    /// See [`Collection::save`]. Read the item again before you save it once more, or the same fields are
+    /// written again.
+    pub fn save<T: Record>(&mut self, item: &Item<T>) -> Result<(), Error> {
+        let device = self.db.0.device;
+        self.edit::<T>(item.id, false, |state| set(state, item.changes(), device))
+    }
+
+    /// See [`Collection::trash`].
+    pub fn trash<T: Record>(&mut self, id: Id) -> Result<(), Error> {
+        self.set_trashed::<T>(id, true, ChangeKind::Trashed)
+    }
+
+    /// See [`Collection::restore`].
+    pub fn restore<T: Record>(&mut self, id: Id) -> Result<(), Error> {
+        self.set_trashed::<T>(id, false, ChangeKind::Restored)
+    }
+
+    fn set_trashed<T: Record>(
+        &mut self,
+        id: Id,
+        trashed: bool,
+        kind: ChangeKind,
+    ) -> Result<(), Error> {
+        let device = self.db.0.device;
+        self.edit::<T>(id, false, |state| {
+            let changed = state.set_trashed(trashed, now_ms(), device)?;
+            Ok(changed.then_some(kind))
+        })
+    }
+
+    /// See [`Collection::delete_forever`].
+    pub fn delete_forever<T: Record>(&mut self, id: Id) -> Result<(), Error> {
+        self.edit::<T>(id, false, |state| {
+            state.delete();
+            Ok(Some(ChangeKind::Deleted))
+        })
+    }
+}
+
+impl fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction").finish_non_exhaustive()
+    }
+}
+
+fn set(
+    state: &mut State,
+    changes: Vec<(&'static str, Value)>,
+    device: [u8; 16],
+) -> Result<Option<ChangeKind>, Error> {
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    state.set(changes, now_ms(), device)?;
+    Ok(Some(ChangeKind::Updated))
+}
+
 /// The records of one kind. Get it from [`Pari::collection`].
 pub struct Collection<T> {
     db: Pari,
@@ -701,32 +931,27 @@ pub struct Collection<T> {
 impl<T: Record> Collection<T> {
     /// Saves a new record and returns its ID.
     pub fn add(&self, value: &T) -> Result<Id, Error> {
-        let id = Id::new()?;
-        self.db.edit::<T>(id, true, |state| {
-            state.set(value.fields(), now_ms(), self.db.0.device)?;
-            Ok(Some(ChangeKind::Added))
-        })?;
-        Ok(id)
+        self.db.transaction(|tx| tx.add(value))
+    }
+
+    /// Reads the record called `name`, or adds `value` under that name if there is none. Use it for what an
+    /// app has one of, such as its settings or an inbox.
+    ///
+    /// The name leads to the same record on every device. If two devices add it before they sync, they
+    /// end up with one. What `value` says gives way to every edit, so a new device does not undo the settings
+    /// of the others.
+    ///
+    /// The name is only a way to find the record: it is not saved, and [`add`](Self::add) never makes such a
+    /// record. One that was moved to the trash or deleted is [`Error::NotFound`]. A deleted name can never
+    /// be used again.
+    pub fn get_or_add(&self, name: &str, value: &T) -> Result<Item<T>, Error> {
+        self.db.transaction(|tx| tx.get_or_add(name, value))
     }
 
     /// Reads a record. `None` if it does not exist, is in the trash or was deleted.
     pub fn get(&self, id: Id) -> Result<Option<Item<T>>, Error> {
-        let unencrypted = self.db.unencrypted::<T>();
         self.db.choose(T::COLLECTION, T::UNENCRYPTED)?;
-        let state = self.db.read(|rows| {
-            let row = self.db.row(id, unencrypted);
-            let found = rows.get(&row)?;
-            let secrets = self.db.secrets(unencrypted);
-            let read = |found: Row| state_as(&secrets, unencrypted, &row, &found.data);
-            self.db.noted(found.map(read).transpose())
-        })?;
-        let Some(state) = state else {
-            return Ok(None);
-        };
-        if state.deleted || state.trashed() || state.collection != T::COLLECTION {
-            return Ok(None);
-        }
-        Item::new(&state).map(Some)
+        self.db.read(|rows| self.db.find(rows, id))
     }
 
     /// Reads the newest copy, lets you edit it and saves the fields you changed, in one step.
@@ -735,14 +960,7 @@ impl<T: Record> Collection<T> {
     /// threads that do so could wait for each other forever. For the same reason, do not wait there for a
     /// thread that uses this one.
     pub fn update(&self, id: Id, edit: impl FnOnce(&mut T)) -> Result<(), Error> {
-        self.db.edit::<T>(id, false, |state| {
-            if state.trashed() {
-                return Err(Error::NotFound(id));
-            }
-            let mut item = Item::<T>::new(state)?;
-            edit(&mut item.value);
-            self.set(state, item.changes())
-        })
+        self.db.transaction(|tx| tx.update(id, edit))
     }
 
     /// Saves the fields that you changed since you read `item`. Other fields keep any edit made
@@ -750,47 +968,24 @@ impl<T: Record> Collection<T> {
     ///
     /// A record that was moved to the trash meanwhile stays there, with your changes.
     pub fn save(&self, item: &mut Item<T>) -> Result<(), Error> {
-        self.db
-            .edit::<T>(item.id, false, |state| self.set(state, item.changes()))?;
+        self.db.transaction(|tx| tx.save(item))?;
         item.saved = item.value.fields();
         Ok(())
     }
 
-    fn set(
-        &self,
-        state: &mut State,
-        changes: Vec<(&'static str, Value)>,
-    ) -> Result<Option<ChangeKind>, Error> {
-        if changes.is_empty() {
-            return Ok(None);
-        }
-        state.set(changes, now_ms(), self.db.0.device)?;
-        Ok(Some(ChangeKind::Updated))
-    }
-
     /// Moves a record to the trash. Bring it back with [`Self::restore`].
     pub fn trash(&self, id: Id) -> Result<(), Error> {
-        self.set_trashed(id, true, ChangeKind::Trashed)
+        self.db.transaction(|tx| tx.trash::<T>(id))
     }
 
     /// Takes a record out of the trash.
     pub fn restore(&self, id: Id) -> Result<(), Error> {
-        self.set_trashed(id, false, ChangeKind::Restored)
-    }
-
-    fn set_trashed(&self, id: Id, trashed: bool, kind: ChangeKind) -> Result<(), Error> {
-        self.db.edit::<T>(id, false, |state| {
-            let changed = state.set_trashed(trashed, now_ms(), self.db.0.device)?;
-            Ok(changed.then_some(kind))
-        })
+        self.db.transaction(|tx| tx.restore::<T>(id))
     }
 
     /// Deletes a record, whether or not it is in the trash. This cannot be undone.
     pub fn delete_forever(&self, id: Id) -> Result<(), Error> {
-        self.db.edit::<T>(id, false, |state| {
-            state.delete();
-            Ok(Some(ChangeKind::Deleted))
-        })
+        self.db.transaction(|tx| tx.delete_forever::<T>(id))
     }
 
     /// Searches the records. Without a filter it finds all that are not in the trash.

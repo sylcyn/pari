@@ -46,6 +46,26 @@ impl Pari {
         self.move_to(link.trim(), None)
     }
 
+    /// Where this device looks for the relay, or `None` if it has no link to one.
+    pub fn relay_address(&self) -> Result<Option<String>, Error> {
+        match self.link() {
+            Err(Error::NotConnected) => Ok(None),
+            link => Ok(Some(Parts::read(&link?)?.address)),
+        }
+    }
+
+    /// Looks for the same relay at another address from now on, such as `home.example.net:7700`. Call it on
+    /// every device after you moved the relay, with its file, to another place.
+    ///
+    /// It does not contact the relay, so it works offline. Another relay at that address cannot take its
+    /// place: syncing then fails. To use another relay, [connect](Self::connect) with a link from it.
+    pub fn set_relay_address(&self, address: &str) -> Result<(), Error> {
+        self.change_link(|link| {
+            let Parts { relay, device, .. } = Parts::read(link)?;
+            Link::new(&relay, &device, address.trim())
+        })
+    }
+
     /// Exchanges changes with the relay, see [`Self::sync_with`].
     ///
     /// The connection stays open for the next call. One thread at a time can sync, the others wait. This

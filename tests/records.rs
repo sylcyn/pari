@@ -384,3 +384,104 @@ fn a_full_record_can_still_go_to_the_trash_and_back() -> Result {
     ));
     Ok(())
 }
+
+#[test]
+fn a_transaction_saves_everything_or_nothing() -> Result {
+    let db = db()?;
+    let tasks = db.collection::<Task>();
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let list = heard.clone();
+    db.on_change(move |db, change| {
+        // By now all of it is saved.
+        let count = db.collection::<Task>().query().count().unwrap_or(99);
+        if let Ok(mut list) = list.lock() {
+            list.push((change.id, change.kind, count));
+        }
+    });
+    let old = tasks.add(&task("old"))?;
+    let (first, second) = db.transaction(|tx| {
+        let first = tx.add(&task("first"))?;
+        let second = tx.add(&Task {
+            parent: Some(first),
+            ..task("second")
+        })?;
+        tx.update::<Task>(first, |t| t.priority = 1)?;
+        let mut item = tx.get::<Task>(first)?.ok_or(Error::NotFound(first))?;
+        assert_eq!(item.priority, 1);
+        item.done = true;
+        tx.save(&item)?;
+        tx.trash::<Task>(old)?;
+        Ok((first, second))
+    })?;
+    let saved = tasks.get(first)?.ok_or(Error::NotFound(first))?;
+    assert_eq!((saved.priority, saved.done), (1, true));
+    let kinds = [
+        (old, ChangeKind::Added, 1),
+        (first, ChangeKind::Added, 2),
+        (second, ChangeKind::Added, 2),
+        (first, ChangeKind::Updated, 2),
+        (first, ChangeKind::Updated, 2),
+        (old, ChangeKind::Trashed, 2),
+    ];
+    let heard = || heard.lock().map(|list| list.clone()).unwrap_or_default();
+    assert_eq!(heard(), kinds);
+
+    // An error, also from the app, undoes all of it. One that the app handles undoes only its step.
+    for deleted in [first, Id::from_bytes([9; 16])] {
+        let result = db.transaction(|tx| {
+            tx.add(&task("lost"))?;
+            tx.restore::<Task>(old)?;
+            tx.delete_forever::<Task>(deleted)?;
+            Err::<(), _>(Error::InvalidId)
+        });
+        assert!(result.is_err());
+    }
+    let panics = std::panic::AssertUnwindSafe(|| {
+        db.transaction(|tx| {
+            let id = tx.add(&task("lost"))?;
+            assert!(tx.get::<Task>(id)?.is_none(), "on purpose");
+            Ok(())
+        })
+    });
+    assert!(std::panic::catch_unwind(panics).is_err());
+    assert_eq!((tasks.query().count()?, heard().len()), (2, 6));
+    let large = Task {
+        tags: vec!["x".repeat(pari::MAX_RECORD_BYTES)],
+        ..task("large")
+    };
+    db.transaction(|tx| {
+        assert!(matches!(tx.add(&large), Err(Error::TooLarge)));
+        tx.add(&task("small"))
+    })?;
+    assert_eq!(tasks.query().count()?, 3);
+    let inside = db.transaction(|_| tasks.query().count());
+    assert!(matches!(inside, Err(Error::Busy)));
+    Ok(())
+}
+
+#[test]
+fn a_name_always_leads_to_the_same_record() -> Result {
+    let db = db()?;
+    let tasks = db.collection::<Task>();
+    let inbox = tasks.get_or_add("inbox", &task("Inbox"))?;
+    tasks.update(inbox.id(), |t| t.title = "Mine".into())?;
+    let again = tasks.get_or_add("inbox", &task("Inbox"))?;
+    assert_eq!((again.id(), again.title.as_str()), (inbox.id(), "Mine"));
+    let other = tasks.get_or_add("other", &task("Other"))?;
+    assert_ne!(other.id(), inbox.id());
+    assert_eq!(tasks.query().count()?, 2);
+
+    // Not silently a new one when it is in the trash or gone.
+    tasks.trash(inbox.id())?;
+    let missing = |result| matches!(result, Err(Error::NotFound(id)) if id == inbox.id());
+    assert!(missing(tasks.get_or_add("inbox", &task("Inbox"))));
+    db.transaction(|tx| {
+        assert!(missing(tx.get_or_add("inbox", &task("Inbox"))));
+        Ok(())
+    })?;
+    tasks.restore(inbox.id())?;
+    assert_eq!(tasks.get_or_add("inbox", &task("Inbox"))?.title, "Mine");
+    tasks.delete_forever(inbox.id())?;
+    assert!(missing(tasks.get_or_add("inbox", &task("Inbox"))));
+    Ok(())
+}

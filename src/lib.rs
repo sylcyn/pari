@@ -52,7 +52,7 @@ mod value;
 #[cfg(feature = "relay")]
 mod wire;
 
-pub use db::{Change, ChangeKind, Collection, Item, Pari};
+pub use db::{Change, ChangeKind, Collection, Item, Pari, Transaction};
 #[cfg(feature = "relay")]
 pub use devices::{Device, Invite, JoinRequest, Joining, RecoveryCode};
 pub use error::Error;

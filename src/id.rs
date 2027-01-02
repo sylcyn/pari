@@ -7,7 +7,7 @@ use crate::error::Error;
 use crate::key::random;
 
 /// Names one record on every device. IDs sort by when the record was added,
-/// according to the clock.
+/// according to the clock. Those from [`get_or_add`](crate::Collection::get_or_add) come first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id([u8; 16]);
 
@@ -44,6 +44,19 @@ impl Id {
         let mut id = random::<16>()?;
         id[..6].copy_from_slice(&time.to_be_bytes()[2..]);
         Ok(Self(id))
+    }
+
+    /// The same for the same name on every device. No clock gives the time 0, so [`Self::new`] never makes
+    /// one of these.
+    pub(crate) fn named(collection: &str, name: &str) -> Self {
+        let mut hasher = blake3::Hasher::new_derive_key("pari.v1.named record");
+        // The length keeps two different pairs apart.
+        hasher.update(&(collection.len() as u64).to_be_bytes());
+        hasher.update(collection.as_bytes());
+        hasher.update(name.as_bytes());
+        let mut id = [0; 16];
+        id[6..].copy_from_slice(&hasher.finalize().as_bytes()[..10]);
+        Self(id)
     }
 
     /// Restores an ID from its bytes.

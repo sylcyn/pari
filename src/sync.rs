@@ -189,6 +189,11 @@ impl Mark {
         [&self.line[..], &version, &[u8::from(self.changed)]].concat()
     }
 
+    /// Whether the relay that `line` is about lacks something in this row.
+    fn waits(&self, line: &Line) -> bool {
+        self.changed || self.line != *line
+    }
+
     /// The version that this row contains, or 0.
     fn version_on(&self, line: &Line) -> u64 {
         if self.line == *line { self.version } else { 0 }
@@ -216,6 +221,22 @@ impl Pari {
         transport: &mut (impl Transport + ?Sized),
     ) -> Result<SyncReport, Error> {
         self.exchange(transport, false)
+    }
+
+    /// How many records here have changes that the relay may not have yet, for example to show "3 changes
+    /// waiting". After a complete sync it is 0, unless some are damaged or the relay refused them.
+    ///
+    /// After this device connects, joins or replaces the key, every record counts until the next sync has
+    /// compared them.
+    pub fn unsynced(&self) -> Result<usize, Error> {
+        self.read(|rows| {
+            let (line, mut count) = (self.about(rows)?.line, 0);
+            rows.marks(&mut |id, mark| {
+                count += usize::from(id != ABOUT && Mark::read(mark).waits(&line));
+                Ok(())
+            })?;
+            Ok(count)
+        })
     }
 
     /// See [`Self::sync_with`] and [`Progress::skip_unknown`].
@@ -459,11 +480,8 @@ impl Pari {
         let mut waiting = Vec::new();
         let same = self.read(|rows| {
             rows.marks(&mut |id, mark| {
-                if id != ABOUT {
-                    let mark = Mark::read(mark);
-                    if mark.changed || mark.line != *line {
-                        waiting.push(id);
-                    }
+                if id != ABOUT && Mark::read(mark).waits(line) {
+                    waiting.push(id);
                 }
                 Ok(())
             })?;

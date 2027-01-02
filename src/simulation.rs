@@ -164,6 +164,23 @@ impl Device {
     fn edit_something(&self, ids: &mut Vec<Id>) -> Result<(), Error> {
         let tasks = self.tasks();
         let number = below(1000).cast_signed();
+        if one_in(12) {
+            note("  adds the inbox and a record in one step");
+            let both = self.db.transaction(|tx| {
+                let title = number.to_string();
+                let new = Task {
+                    title,
+                    done: false,
+                    priority: 0,
+                };
+                Ok([tx.get_or_add("inbox", &new)?.id(), tx.add(&new)?])
+            });
+            // It may have been deleted.
+            if !matches!(both, Err(Error::NotFound(_))) {
+                ids.extend(both?);
+            }
+            return Ok(());
+        }
         if ids.is_empty() || one_in(4) {
             note(format!("  adds record {}", ids.len()));
             ids.push(tasks.add(&Task {

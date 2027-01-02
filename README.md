@@ -101,6 +101,33 @@ A hook runs after the change is saved, on the thread that made it. `change.from_
 came from another device. A hook does not hear about changes made by another program. Use the `db` it is
 given: a hook that owns one keeps the file open forever.
 
+### Save several records in one step
+
+Either all of it is saved or, if something fails, none of it:
+
+```rust
+db.transaction(|tx| {
+    let project = Some(tx.add(&Project { name: "Move".into() })?);
+    tx.add(&Task { title: "Rent a van".into(), project })?;
+    tx.add(&Task { title: "Pack".into(), project })
+})?;
+```
+
+Hooks run afterwards. Another device may get the records one after the other.
+
+### Keep a record that exists once
+
+Settings or an inbox exist once, on all devices together. Give such a record a name instead of adding it:
+
+```rust
+let mut settings = db.collection::<Settings>().get_or_add("main", &Settings::default())?;
+settings.dark = true;
+db.collection().save(&mut settings)?;
+```
+
+Two devices that add it before they sync end up with one record, and the defaults of a new device never
+undo an edit. Do not delete such a record forever: its name cannot be used again.
+
 ### Use the trash
 
 ```rust
@@ -131,6 +158,15 @@ draws the app.
   edit wins by their clocks. A device whose clock is more than 10 minutes off gets `Error::WrongClock`
   instead of a sync. Edits that it made meanwhile keep the wrong time.
 - Moving a record to the trash does not undo edits to it. Deleting one forever does, on every device.
+
+`db.unsynced()` counts the records with changes that the relay does not have yet, for example to show "3
+changes waiting". `db.relay_address()` is `None` while the device is not connected to a relay.
+
+If the relay moves to another address, tell every device. Nobody has to join again:
+
+```rust
+db.set_relay_address("new.example.net:7700")?;
+```
 
 ### Add a device
 

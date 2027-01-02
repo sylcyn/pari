@@ -484,3 +484,49 @@ fn the_same_value_from_two_devices_is_not_reported_as_a_change() -> Result {
     assert_eq!(b.sync_with(relay)?.received, 0);
     Ok(())
 }
+
+#[test]
+fn a_record_with_a_name_is_one_on_all_devices_and_defaults_undo_nothing() -> Result {
+    let relay = &mut MemoryRelay::new()?;
+    let ((phone, on_phone), (laptop, on_laptop)) = (device(1)?, device(1)?);
+    let inbox = on_phone.get_or_add("inbox", &task("Inbox"))?;
+    on_phone.update(inbox.id(), |t| t.done = true)?;
+    phone.sync_with(relay)?;
+    // Later, but before it knows of the other.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let copy = on_laptop.get_or_add("inbox", &task("Posteingang"))?;
+    assert_eq!(copy.id(), inbox.id());
+    on_laptop.update(copy.id(), |t| t.title = "Mine".into())?;
+    for db in [&laptop, &phone, &laptop] {
+        db.sync_with(relay)?;
+    }
+    for tasks in [on_phone, on_laptop] {
+        let all = tasks.query().to_vec()?;
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].title.as_str(), all[0].done), ("Mine", true));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_number_of_unsynced_records_is_known() -> Result {
+    let relay = &mut MemoryRelay::new()?;
+    let ((phone, tasks), (laptop, _)) = (device(1)?, device(1)?);
+    assert_eq!(phone.unsynced()?, 0);
+    let id = tasks.add(&task("Milk"))?;
+    tasks.add(&task("Bread"))?;
+    tasks.update(id, |t| t.done = true)?;
+    assert_eq!(phone.unsynced()?, 2);
+    assert!(
+        phone
+            .sync_with(&mut Bad(relay.clone(), |page| page.more = true))
+            .is_err()
+    );
+    assert_eq!(phone.unsynced()?, 2);
+    phone.sync_with(relay)?;
+    laptop.sync_with(relay)?;
+    assert_eq!((phone.unsynced()?, laptop.unsynced()?), (0, 0));
+    tasks.delete_forever(id)?;
+    assert_eq!(phone.unsynced()?, 1);
+    Ok(())
+}

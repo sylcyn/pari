@@ -707,3 +707,39 @@ fn joining_and_recovering_can_be_interrupted_anywhere() -> Result {
         Ok(cut)
     })
 }
+
+#[test]
+fn a_relay_can_move_to_another_address() -> Result {
+    let folder = Folder::new()?;
+    let (server, at) = serve(&folder.file("relay.db"))?;
+    let (file, key) = (folder.file("phone.db"), Key::generate()?);
+    let phone = Pari::open(&file, key.clone())?;
+    assert_eq!(phone.relay_address()?, None);
+    assert_fails!(phone.set_relay_address("localhost:1"), Error::NotConnected);
+    let old = at.to_string();
+    let link = server.add_device("todo", "phone", &old, Rights::Manage)?;
+    phone.connect(link.as_str())?;
+    add(&phone, "Milk")?;
+    phone.sync()?;
+
+    // The same relay, somewhere else.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let new = listener.local_addr()?.to_string();
+    std::thread::spawn(move || server.serve(&listener, |e| eprintln!("{e}")).map(drop));
+    assert_fails!(phone.set_relay_address("no port"), Error::InvalidLink);
+    assert_eq!(phone.relay_address()?, Some(old));
+    phone.set_relay_address(&format!(" {new} "))?;
+    add(&phone, "Bread")?;
+    drop(phone);
+    let phone = Pari::open(&file, key)?;
+    assert_eq!(phone.relay_address()?, Some(new));
+    // Nothing starts over.
+    assert_eq!(phone.unsynced()?, 1);
+    assert_eq!(phone.sync()?.sent, 1);
+
+    // Another relay there does not get anything.
+    let (_, other) = serve(&folder.file("other.db"))?;
+    phone.set_relay_address(&other.to_string())?;
+    assert!(phone.sync().is_err());
+    Ok(())
+}
